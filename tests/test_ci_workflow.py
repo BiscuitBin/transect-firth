@@ -13,6 +13,7 @@ import anyio
 import pytest
 
 from git_helpers import isolated_git_env, run_git
+from yaml_parser import YamlParseError, YamlValue, parse_yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -25,22 +26,7 @@ PYTHON_VERSION_FILE = REPO_ROOT / ".python-version"
 USES_PIN_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)(.*)$")
 SHA_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 VERSION_COMMENT_RE = re.compile(r"#\s*v\d+(?:\.\d+)*\b")
-RUN_HEADER_RE = re.compile(r"^(?P<indent>[ \t]*)(?:-\s*)?run:[ \t]*(?P<rest>.*)$")
-MATRIX_PAIR_RE = re.compile(
-    r"^\s*-\s*os:\s*(?P<os>[A-Za-z0-9_.-]+)\s*\n"
-    r"\s*python-version:\s*['\"](?P<py>[A-Za-z0-9_.-]+)['\"]\s*$",
-    re.MULTILINE,
-)
-EXPECTED_LEGS_RE = re.compile(
-    r"^\s*EXPECTED_LEGS:\s*\|\s*\n(?P<legs>(?:\s+[A-Za-z0-9_.-]+\s*\n)+)",
-    re.MULTILINE,
-)
-VERIFY_STEP_RUN_RE = re.compile(
-    r"-\s*name:\s*Verify every expected job and matrix leg succeeded\s*\n"
-    r"(?:(?!\s*-\s*name:).*\n)*?"
-    r"(?P<indent>[ \t]+)run:\s*\|\s*\n(?P<script>(?:(?P=indent)[ \t]+.*\n|\s*\n)+)",
-    re.MULTILINE,
-)
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 FORBIDDEN_SECRET_PATTERNS = (
     re.compile(r"\bsecrets\s*\.", re.IGNORECASE),
     re.compile(r"\bsecrets\s*\[", re.IGNORECASE),
@@ -48,24 +34,28 @@ FORBIDDEN_SECRET_PATTERNS = (
     re.compile(r"\bGITHUB_TOKEN\b"),
     re.compile(r"\bgithub\.token\b", re.IGNORECASE),
 )
-HAS_BAD_RESULT_LINE = (
-    "HAS_BAD_RESULT: ${{ contains(needs.*.result, 'failure') "
+EXPECTED_CONCURRENCY_GROUP = (
+    "ci-${{ github.workflow }}-"
+    "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+)
+EXPECTED_CANCEL_IN_PROGRESS = "${{ github.event_name == 'pull_request' }}"
+EXPECTED_NEEDED_RESULTS_EXPR = "${{ join(needs.*.result, ' ') }}"
+EXPECTED_HAS_NON_SUCCESS_EXPR = (
+    "${{ contains(needs.*.result, 'failure') "
     "|| contains(needs.*.result, 'cancelled') "
     "|| contains(needs.*.result, 'skipped') }}"
 )
 HEX_SHA_LEN = 40
-EXPECTED_MATRIX = (
-    ("ubuntu-latest", "3.14"),
-    ("ubuntu-latest", "3.15"),
-    ("ubuntu-24.04-arm", "3.15"),
-    ("macos-latest", "3.15"),
-)
+REQUIRED_GATE_JOBS: dict[str, tuple[str, str]] = {
+    "linux-x86_64-py314": ("ubuntu-latest", "3.14"),
+    "linux-x86_64-py315": ("ubuntu-latest", "3.15"),
+    "linux-aarch64-py315": ("ubuntu-24.04-arm", "3.15"),
+    "macos-arm64-py315": ("macos-latest", "3.15"),
+}
 EXPECTED_GATE_STEP_NAMES = (
     "Check out repository",
     "Set up toolchain and worktree",
     "Run full check",
-    "Record leg success signal",
-    "Upload leg success signal",
 )
 DISALLOWED_DIRECT_CI_TOOLS = (
     "ruff",
@@ -78,163 +68,646 @@ DISALLOWED_DIRECT_CI_TOOLS = (
     "gitleaks",
     "tach",
 )
+DISALLOWED_SIGNAL_ACTIONS = ("actions/upload-artifact", "actions/download-artifact")
 
 
-def _strip_yaml_comments(text: str) -> str:
-    """Remove whole-line `#` comments for structural YAML inspection.
-
-    Returns:
-        Text with comment-only lines omitted.
-    """
-    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-
-
-def _extract_jobs(text: str) -> dict[str, str]:
-    """Split a workflow's `jobs:` mapping into `{job_id: raw_job_text}` entries.
+def _as_dict(value: YamlValue) -> dict[str, YamlValue] | None:
+    """Narrow a YAML value to a mapping when possible.
 
     Returns:
-        Mapping from job ID to its raw indented YAML block.
+        The dict if `value` is a dict, otherwise `None`.
     """
-    lines = text.splitlines(keepends=True)
-    jobs_start: int | None = None
-    for idx, line in enumerate(lines):
-        if re.match(r"^jobs:\s*(?:#.*)?$", line):
-            jobs_start = idx + 1
-            break
-    if jobs_start is None:
-        return {}
-
-    jobs: dict[str, list[str]] = {}
-    current_job: str | None = None
-    for line in lines[jobs_start:]:
-        stripped = line.lstrip(" ")
-        indent = len(line) - len(stripped)
-        if stripped.strip() and not stripped.startswith("#") and indent == 0:
-            break
-        job_match = re.match(r"^  ([A-Za-z_][A-Za-z0-9_-]*):\s*(?:#.*)?$", line)
-        if job_match is not None:
-            current_job = job_match.group(1)
-            jobs[current_job] = [line]
-        elif current_job is not None:
-            jobs[current_job].append(line)
-    return {name: "".join(chunk) for name, chunk in jobs.items()}
+    return value if isinstance(value, dict) else None
 
 
-def _extract_steps(block: str) -> list[str]:
-    """Split a job or composite action `steps:` sequence into individual step blocks.
+def _as_step_list(value: YamlValue) -> list[dict[str, YamlValue]] | None:
+    """Narrow a YAML `steps` value to a list of step mappings.
 
     Returns:
-        Ordered list of raw YAML step strings.
+        List of step dicts if valid, otherwise `None`.
     """
-    lines = block.splitlines(keepends=True)
-    steps_idx: int | None = None
-    steps_indent = 0
-    for idx, line in enumerate(lines):
-        match = re.match(r"^([ ]*)steps:\s*(?:#.*)?$", line)
-        if match is not None:
-            steps_idx = idx + 1
-            steps_indent = len(match.group(1))
-            break
-    if steps_idx is None:
-        return []
-
-    steps: list[list[str]] = []
-    step_indent: int | None = None
-    for line in lines[steps_idx:]:
-        stripped = line.lstrip(" ")
-        indent = len(line) - len(stripped)
-        if stripped.strip() and not stripped.startswith("#") and indent <= steps_indent:
-            break
-        if step_indent is None and stripped.startswith("- "):
-            step_indent = indent
-        if step_indent is not None and indent == step_indent and stripped.startswith("- "):
-            steps.append([line])
-        elif steps:
-            steps[-1].append(line)
-    return ["".join(step) for step in steps]
+    if not isinstance(value, list):
+        return None
+    steps: list[dict[str, YamlValue]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        steps.append(item)
+    return steps
 
 
-def _collect_indented_lines(
-    lines: list[str],
-    start: int,
-    base_indent: int,
-    *,
-    stop_on_blank_or_comment: bool,
-) -> tuple[int, list[str]]:
-    """Collect lines more indented than `base_indent` starting at `start`.
+def _walk_yaml_strings(value: YamlValue) -> list[str]:
+    """Collect every string key and scalar string value in a parsed YAML tree.
 
     Returns:
-        Tuple of `(next_index, collected_lines)`.
+        Flat list of all string keys and string values.
     """
-    collected: list[str] = []
-    idx = start
-    while idx < len(lines):
-        body_line = lines[idx]
-        if not body_line.strip():
-            if stop_on_blank_or_comment:
-                break
-            collected.append("")
-            idx += 1
+    found: list[str] = []
+    if isinstance(value, str):
+        found.append(value)
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_walk_yaml_strings(item))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            found.append(key)
+            found.extend(_walk_yaml_strings(item))
+    return found
+
+
+def _validate_external_action_pins(text: str, parsed: dict[str, YamlValue]) -> list[str]:
+    """Verify every external `uses:` is pinned to a 40-char SHA with a `# vX.Y.Z` comment.
+
+    Returns:
+        Validation error messages for any unpinned or uncommented external action.
+    """
+    errors: list[str] = []
+    raw_targets: list[str] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        if raw_line.lstrip().startswith("#"):
             continue
-        if stop_on_blank_or_comment and body_line.lstrip().startswith("#"):
-            break
-        line_indent = len(body_line) - len(body_line.lstrip(" "))
-        if line_indent <= base_indent:
-            break
-        collected.append(body_line.strip() if stop_on_blank_or_comment else body_line)
-        idx += 1
-    return (idx, collected)
-
-
-def _extract_run_blocks(text: str) -> list[tuple[int, str]]:
-    """Extract every `run:` scalar (single-line, block, or plain multiline) from raw YAML.
-
-    Returns:
-        List of `(1-based start line, raw run content)` pairs including `#` shell comments.
-    """
-    blocks: list[tuple[int, str]] = []
-    lines = text.splitlines()
-    idx = 0
-    while idx < len(lines):
-        line = lines[idx]
-        match = None if line.lstrip().startswith("#") else RUN_HEADER_RE.match(line)
+        match = USES_PIN_RE.match(raw_line)
         if match is None:
-            idx += 1
             continue
-        start_line = idx + 1
-        base_indent = len(match.group("indent"))
-        rest = match.group("rest").strip()
-        is_block_scalar = bool(re.match(r"^[|>][+-]?\d*(?:\s+#.*)?$", rest))
-        if is_block_scalar or not rest:
-            idx, collected = _collect_indented_lines(
-                lines,
-                idx + 1,
-                base_indent,
-                stop_on_blank_or_comment=False,
+        target, trailing = match.group(1).strip("'\""), match.group(2)
+        if target.startswith("./"):
+            continue
+        raw_targets.append(target)
+        if not SHA_USES_RE.match(target):
+            errors.append(f"line {line_no}: external action {target!r} is not pinned to a 40-SHA")
+        if not VERSION_COMMENT_RE.search(trailing):
+            errors.append(
+                f"line {line_no}: external action {target!r} is missing a '# vX.Y.Z' comment",
             )
-            blocks.append((start_line, "\n".join(collected)))
-            continue
-        idx, tail = _collect_indented_lines(
-            lines,
-            idx + 1,
-            base_indent,
-            stop_on_blank_or_comment=True,
+    if not raw_targets:
+        errors.append("expected at least one pinned external action")
+
+    parsed_external = [
+        target for target in _collect_parsed_uses(parsed) if not target.startswith("./")
+    ]
+    errors.extend(
+        f"parsed external action {target!r} is not pinned to a 40-SHA"
+        for target in parsed_external
+        if not SHA_USES_RE.match(target)
+    )
+    if len(raw_targets) != len(parsed_external):
+        errors.append(
+            "every external 'uses:' must be a single-line pinned reference with '# vX.Y.Z'",
         )
-        blocks.append((start_line, "\n".join([rest, *tail])))
-    return blocks
+    return errors
 
 
-def _find_run_block_expressions(text: str) -> list[str]:
-    """Detect `${{ ... }}` interpolation inside any `run:` block, including `#` comment lines.
+def _collect_parsed_uses(value: YamlValue) -> list[str]:
+    """Collect every `uses` value from parsed YAML mappings.
 
     Returns:
-        Validation error messages for any interpolated `run:` block.
+        List of string `uses` targets.
     """
-    return [
-        f"line {start_line}: run block must not interpolate GitHub expressions"
-        for start_line, content in _extract_run_blocks(text)
-        if "${{" in content
+    found: list[str] = []
+    if isinstance(value, list):
+        for item in value:
+            found.extend(_collect_parsed_uses(item))
+    elif isinstance(value, dict):
+        uses = value.get("uses")
+        if isinstance(uses, str):
+            found.append(uses)
+        for item in value.values():
+            found.extend(_collect_parsed_uses(item))
+    return found
+
+
+def _validate_no_secrets_or_tokens(parsed: dict[str, YamlValue], label: str) -> list[str]:
+    """Ensure no parsed YAML string references repository secrets or explicit GitHub tokens.
+
+    Returns:
+        Validation error messages for any forbidden secret or token reference.
+    """
+    strings = _walk_yaml_strings(parsed)
+    errors: list[str] = []
+    for text in strings:
+        errors.extend(
+            f"{label} must not reference secrets or tokens ({pattern.pattern})"
+            for pattern in FORBIDDEN_SECRET_PATTERNS
+            if pattern.search(text)
+        )
+    return errors
+
+
+def _validate_no_run_expressions(steps: list[dict[str, YamlValue]], owner: str) -> list[str]:
+    """Reject `${{ ... }}` interpolation inside any parsed step `run:` scalar.
+
+    Returns:
+        Validation error messages for any interpolated `run:` string.
+    """
+    errors: list[str] = []
+    for idx, step in enumerate(steps, start=1):
+        run_cmd = step.get("run")
+        if isinstance(run_cmd, str) and "${{" in run_cmd:
+            errors.append(f"{owner} step {idx}: run script must not interpolate expressions")
+    return errors
+
+
+def _validate_ci_triggers(doc: dict[str, YamlValue]) -> list[str]:
+    """Verify workflow triggers (`pull_request`, `push` to `main`, no `workflow_call`).
+
+    Returns:
+        Validation error messages for invalid trigger configuration.
+    """
+    triggers = _as_dict(doc.get("on"))
+    if triggers is None:
+        return ["workflow must define an 'on' trigger mapping"]
+    errors: list[str] = []
+    if "pull_request" not in triggers:
+        errors.append("workflow must trigger on pull_request")
+    push = _as_dict(triggers.get("push"))
+    branches = push.get("branches") if push is not None else None
+    if not isinstance(branches, list) or "main" not in branches:
+        errors.append("workflow must trigger on push to branches: ['main']")
+    if "workflow_call" in triggers:
+        errors.append("workflow must not expose unused workflow_call trigger")
+    return errors
+
+
+def _validate_ci_security_and_concurrency(
+    doc: dict[str, YamlValue],
+    jobs: dict[str, YamlValue],
+) -> list[str]:
+    """Verify read-only permissions, PR-only concurrency, no secrets, and safe checkouts.
+
+    Returns:
+        Validation error messages for security or concurrency regressions.
+    """
+    errors = _validate_no_secrets_or_tokens(doc, "workflow")
+    if doc.get("permissions") != {"contents": "read"}:
+        errors.append("workflow must declare read-only 'permissions: contents: read'")
+
+    concurrency = _as_dict(doc.get("concurrency"))
+    if concurrency is None:
+        errors.append("workflow must declare top-level concurrency")
+    else:
+        if concurrency.get("group") != EXPECTED_CONCURRENCY_GROUP:
+            errors.append("concurrency group must isolate non-pull-request runs via github.run_id")
+        if concurrency.get("cancel-in-progress") != EXPECTED_CANCEL_IN_PROGRESS:
+            errors.append("concurrency must cancel in-progress runs only on pull_request")
+
+    for job_id, raw_job in jobs.items():
+        job = _as_dict(raw_job)
+        if job is None:
+            errors.append(f"job {job_id!r} must be a mapping")
+            continue
+        if "concurrency" in job:
+            errors.append(f"job {job_id!r} must not override top-level concurrency")
+        job_perms = job.get("permissions")
+        if job_perms is not None and job_perms != {"contents": "read"}:
+            errors.append(f"job {job_id!r} must not escalate token permissions")
+        steps = _as_step_list(job.get("steps"))
+        if steps is None:
+            continue
+        errors.extend(_validate_no_run_expressions(steps, f"job {job_id!r}"))
+        errors.extend(_validate_job_checkouts_and_artifacts(job_id, steps))
+    return errors
+
+
+def _validate_job_checkouts_and_artifacts(
+    job_id: str,
+    steps: list[dict[str, YamlValue]],
+) -> list[str]:
+    """Verify every checkout sets `persist-credentials: false` and no artifact signal is used.
+
+    Returns:
+        Validation error messages for unsafe checkouts or forbidden artifact steps.
+    """
+    errors: list[str] = []
+    for step in steps:
+        uses = step.get("uses")
+        if not isinstance(uses, str):
+            continue
+        if uses.startswith("actions/checkout@"):
+            with_cfg = _as_dict(step.get("with"))
+            if with_cfg is None or with_cfg.get("persist-credentials") is not False:
+                errors.append(f"job {job_id!r} checkout step must set persist-credentials: false")
+        if any(uses.startswith(f"{repo}@") for repo in DISALLOWED_SIGNAL_ACTIONS):
+            errors.append(f"job {job_id!r} must not use {uses!r} for check signaling")
+    return errors
+
+
+def _validate_gate_run_command(job_id: str, run_cmd: YamlValue) -> list[str]:
+    """Verify a gate job's `run` step executes only `just check` without direct tools.
+
+    Returns:
+        Validation error messages for disallowed commands.
+    """
+    if not isinstance(run_cmd, str) or run_cmd.strip() != "just check":
+        return [f"job {job_id!r} check step must run 'just check', got {run_cmd!r}"]
+    return []
+
+
+def _validate_gate_all_runs(job_id: str, steps: list[dict[str, YamlValue]]) -> list[str]:
+    """Reject direct CI tool calls, non-`check` just recipes, or `.python-version` edits.
+
+    Returns:
+        Validation error messages for any disallowed command in `steps`.
+    """
+    errors: list[str] = []
+    for step in steps:
+        run_cmd = step.get("run")
+        if not isinstance(run_cmd, str):
+            continue
+        if re.search(r"(?<![A-Za-z0-9_])\.python-version\b", run_cmd):
+            errors.append(f"job {job_id!r} must not reference or edit .python-version directly")
+        errors.extend(
+            f"job {job_id!r} must not call {tool!r} directly outside just check"
+            for tool in DISALLOWED_DIRECT_CI_TOOLS
+            if re.search(rf"\b{re.escape(tool)}\b", run_cmd)
+        )
+        errors.extend(
+            f"job {job_id!r} must invoke 'just check', not 'just {match.group(1)}'"
+            for match in re.finditer(r"\bjust\s+([A-Za-z0-9_-]+)", run_cmd)
+            if match.group(1) != "check"
+        )
+    return errors
+
+
+def _validate_required_gate_steps(
+    job_id: str,
+    steps: list[dict[str, YamlValue]],
+    expected_python: str,
+) -> list[str]:
+    """Validate step order, forbidden keys, setup delegation, and `just check` on a gate job.
+
+    Returns:
+        Validation error messages for step-level gate regressions.
+    """
+    errors = _validate_gate_all_runs(job_id, steps)
+    for idx, step in enumerate(steps, start=1):
+        if "if" in step:
+            errors.append(f"required job {job_id!r} step {idx} must not declare 'if:'")
+        if "continue-on-error" in step:
+            errors.append(
+                f"required job {job_id!r} step {idx} must not declare 'continue-on-error'",
+            )
+
+    names = tuple(step.get("name") for step in steps)
+    if names != EXPECTED_GATE_STEP_NAMES:
+        errors.append(
+            f"required job {job_id!r} steps must match {EXPECTED_GATE_STEP_NAMES!r}, "
+            f"got {names!r}",
+        )
+        return errors
+
+    checkout_step, setup_step, check_step = steps
+    uses_checkout = checkout_step.get("uses")
+    if not isinstance(uses_checkout, str) or not uses_checkout.startswith("actions/checkout@"):
+        errors.append(f"required job {job_id!r} first step must use actions/checkout")
+
+    setup_with = _as_dict(setup_step.get("with"))
+    if setup_step.get("uses") != "./.github/actions/setup":
+        errors.append(f"required job {job_id!r} setup step must use ./.github/actions/setup")
+    if setup_with is None or setup_with.get("python-version") != expected_python:
+        actual_py = None if setup_with is None else setup_with.get("python-version")
+        errors.append(
+            f"required job {job_id!r} must pass python-version {expected_python!r} to setup, "
+            f"got {actual_py!r}",
+        )
+    errors.extend(_validate_gate_run_command(job_id, check_step.get("run")))
+    return errors
+
+
+def _validate_required_gate_job(
+    job_id: str,
+    raw_job: YamlValue,
+    expected_runner: str,
+    expected_python: str,
+) -> list[str]:
+    """Validate one required platform/Python job is bound to its exact runner and Python pin.
+
+    Returns:
+        Validation error messages for any violated required-job invariant.
+    """
+    job = _as_dict(raw_job)
+    if job is None:
+        return [f"required job {job_id!r} is missing or not a mapping"]
+
+    runner_msg = (
+        f"required job {job_id!r} must bind runs-on to {expected_runner!r}, "
+        f"got {job.get('runs-on')!r}"
+    )
+    checks = (
+        (
+            "strategy" not in job,
+            f"required job {job_id!r} must be a standalone job without strategy/matrix",
+        ),
+        ("if" not in job, f"required job {job_id!r} must not declare a conditional 'if:'"),
+        (
+            "continue-on-error" not in job,
+            f"required job {job_id!r} must not declare 'continue-on-error'",
+        ),
+        (job.get("runs-on") == expected_runner, runner_msg),
+    )
+    errors = [msg for ok, msg in checks if not ok]
+    steps = _as_step_list(job.get("steps"))
+    if steps is None:
+        errors.append(f"required job {job_id!r} must define a steps sequence")
+        return errors
+    errors.extend(_validate_required_gate_steps(job_id, steps, expected_python))
+    return errors
+
+
+def _normalize_needs(raw_needs: YamlValue) -> list[str]:
+    """Normalize a job's `needs` value (string or list of strings) to a list of job IDs.
+
+    Returns:
+        List of needed job names, or empty list if invalid/absent.
+    """
+    if isinstance(raw_needs, str):
+        return [raw_needs]
+    if isinstance(raw_needs, list) and all(isinstance(item, str) for item in raw_needs):
+        return [str(item) for item in raw_needs]
+    return []
+
+
+def _validate_check_step(step: dict[str, YamlValue]) -> list[str]:
+    """Validate the single verification step inside the `check` summary job.
+
+    Returns:
+        Validation error messages for any violated `check` step invariant.
+    """
+    env = _as_dict(step.get("env"))
+    run_cmd = step.get("run")
+    checks = (
+        ("continue-on-error" not in step, "check step must not declare 'continue-on-error'"),
+        (step.get("if") == "always()", "check verification step must set 'if: always()'"),
+        (
+            env is not None and env.get("NEEDED_RESULTS") == EXPECTED_NEEDED_RESULTS_EXPR,
+            "check step must pass join(needs.*.result, ' ') in NEEDED_RESULTS",
+        ),
+        (
+            env is not None and env.get("HAS_NON_SUCCESS") == EXPECTED_HAS_NON_SUCCESS_EXPR,
+            "check step must check failure, cancelled, and skipped with '||' in HAS_NON_SUCCESS",
+        ),
+        (
+            isinstance(run_cmd, str) and "exit 1" in run_cmd,
+            "check verification step must fail with 'exit 1' on non-success",
+        ),
+    )
+    return [msg for ok, msg in checks if not ok]
+
+
+def _validate_ci_check_job(raw_check: YamlValue) -> list[str]:
+    """Validate the single required `check` summary job derives its verdict from `needs.*.result`.
+
+    Returns:
+        Validation error messages for any violated `check` job invariant.
+    """
+    check = _as_dict(raw_check)
+    if check is None:
+        return ["workflow must define summary job 'check'"]
+
+    needs = _normalize_needs(check.get("needs"))
+    missing_needs = sorted(set(REQUIRED_GATE_JOBS) - set(needs))
+    checks = (
+        (check.get("name") == "check", "check job must set name: check"),
+        (check.get("if") == "always()", "check job must set job-level 'if: always()'"),
+        ("continue-on-error" not in check, "check job must not declare 'continue-on-error'"),
+        (
+            not missing_needs,
+            f"check job needs is missing required gate job(s): {missing_needs}",
+        ),
+    )
+    errors = [msg for ok, msg in checks if not ok]
+    steps = _as_step_list(check.get("steps"))
+    if steps is None or len(steps) != 1:
+        errors.append("check job must contain exactly one verification step")
+        return errors
+    errors.extend(_validate_check_step(steps[0]))
+    return errors
+
+
+def _validate_ci_workflow_text(text: str) -> list[str]:
+    """Parse and validate a CI workflow YAML document against all ticket 09 invariants.
+
+    Returns:
+        List of all validation error messages (empty when valid).
+    """
+    try:
+        parsed = parse_yaml(text)
+    except YamlParseError as exc:
+        return [f"invalid YAML: {exc}"]
+
+    doc = _as_dict(parsed)
+    if doc is None:
+        return ["CI workflow root must be a YAML mapping"]
+
+    jobs = _as_dict(doc.get("jobs"))
+    if jobs is None:
+        return ["CI workflow must define a 'jobs' mapping"]
+
+    errors = [
+        *_validate_external_action_pins(text, doc),
+        *_validate_ci_triggers(doc),
+        *_validate_ci_security_and_concurrency(doc, jobs),
     ]
+    for job_id, (expected_runner, expected_python) in REQUIRED_GATE_JOBS.items():
+        errors.extend(
+            _validate_required_gate_job(
+                job_id,
+                jobs.get(job_id),
+                expected_runner,
+                expected_python,
+            ),
+        )
+    errors.extend(_validate_ci_check_job(jobs.get("check")))
+    check_doc = _as_dict(jobs.get("check"))
+    if check_doc is not None:
+        for needed_id in _normalize_needs(check_doc.get("needs")):
+            needed_job = _as_dict(jobs.get(needed_id))
+            if needed_job is None:
+                errors.append(f"check job needs unknown job {needed_id!r}")
+                continue
+            if "continue-on-error" in needed_job:
+                errors.append(f"needed job {needed_id!r} must not declare 'continue-on-error'")
+            needed_steps = _as_step_list(needed_job.get("steps")) or []
+            errors.extend(
+                f"needed job {needed_id!r} step {idx} must not declare 'continue-on-error'"
+                for idx, step in enumerate(needed_steps, start=1)
+                if "continue-on-error" in step
+            )
+    return errors
+
+
+def _validate_setup_uv_and_just(steps_by_name: dict[str, dict[str, YamlValue]]) -> list[str]:
+    """Validate `Set up uv`, `Set PREK_HOME`, and `Install just` steps in the setup action.
+
+    Returns:
+        Validation error messages for uv, PREK_HOME, or rust-just step regressions.
+    """
+    errors: list[str] = []
+    uv_step = steps_by_name.get("Set up uv")
+    uv_with = _as_dict(uv_step.get("with")) if uv_step is not None else None
+    uv_uses = uv_step.get("uses") if uv_step is not None else None
+    uv_ok = all(
+        (
+            isinstance(uv_uses, str) and uv_uses.startswith("astral-sh/setup-uv@"),
+            uv_with is not None,
+            uv_with is not None and isinstance(uv_with.get("version"), str),
+            uv_with is not None and bool(SEMVER_RE.match(str(uv_with.get("version")))),
+            uv_with is not None
+            and uv_with.get("python-version") == "${{ inputs.python-version }}",
+            uv_with is not None and uv_with.get("enable-cache") == "${{ inputs.cache == 'true' }}",
+            uv_with is not None and uv_with.get("cache-dependency-glob") == "uv.lock",
+        ),
+    )
+    if not uv_ok:
+        errors.append(
+            "setup action must pin uv, export UV_PYTHON via python-version, "
+            "and key uv cache on uv.lock",
+        )
+
+    prek_home = steps_by_name.get("Set PREK_HOME")
+    if (
+        prek_home is None
+        or prek_home.get("if") != "inputs.initialize == 'true'"
+        or prek_home.get("run") != 'echo "PREK_HOME=$HOME/.cache/prek" >> "$GITHUB_ENV"'
+    ):
+        errors.append("setup action must export PREK_HOME=$HOME/.cache/prek outside worktree")
+
+    just_step = steps_by_name.get("Install just")
+    just_run = just_step.get("run") if just_step is not None else None
+    if (
+        not isinstance(just_run, str)
+        or not re.search(r"\buv tool install rust-just==\d+\.\d+\.\d+\b", just_run)
+        or 'uv tool dir --bin >> "$GITHUB_PATH"' not in just_run
+    ):
+        errors.append("setup action must install exact-pinned rust-just and update GITHUB_PATH")
+    return errors
+
+
+def _validate_setup_prek_and_init(steps_by_name: dict[str, dict[str, YamlValue]]) -> list[str]:
+    """Validate `Restore prek cache`, `Initialize worktree`, and `Save prek cache` steps.
+
+    Returns:
+        Validation error messages for prek cache or `just initialize` regressions.
+    """
+    errors: list[str] = []
+    restore = steps_by_name.get("Restore prek cache")
+    restore_with = _as_dict(restore.get("with")) if restore is not None else None
+    restore_uses = restore.get("uses") if restore is not None else None
+    restore_key = restore_with.get("key") if restore_with is not None else None
+    required_key_tokens = (
+        "runner.os",
+        "runner.arch",
+        "inputs.python-version",
+        ".pre-commit-*.yaml",
+        "Justfile",
+        "pyproject.toml",
+        "uv.lock",
+        "scripts/*.py",
+        "scripts/*.sh",
+    )
+    restore_ok = all(
+        (
+            restore is not None,
+            restore is not None and restore.get("id") == "prek-cache",
+            restore is not None
+            and restore.get("if") == "inputs.cache == 'true' && inputs.initialize == 'true'",
+            isinstance(restore_uses, str) and restore_uses.startswith("actions/cache/restore@"),
+            restore_with is not None and restore_with.get("path") == "~/.cache/prek",
+            isinstance(restore_key, str)
+            and all(token in restore_key for token in required_key_tokens),
+        ),
+    )
+    if not restore_ok:
+        errors.append("setup action must restore ~/.cache/prek keyed on runner, python, and pins")
+
+    init_step = steps_by_name.get("Initialize worktree")
+    if (
+        init_step is None
+        or init_step.get("if") != "inputs.initialize == 'true'"
+        or init_step.get("run") != "just initialize"
+    ):
+        errors.append("setup action must run 'just initialize'")
+
+    state_step = steps_by_name.get("Check whether prek cache was populated")
+    state_run = state_step.get("run") if state_step is not None else None
+    if (
+        state_step is None
+        or state_step.get("id") != "prek-cache-state"
+        or state_step.get("if") != "inputs.cache == 'true' && inputs.initialize == 'true'"
+        or not isinstance(state_run, str)
+        or 'if [ -d "$HOME/.cache/prek" ] && [ -n "$(ls -A "$HOME/.cache/prek")" ]; then'
+        not in state_run
+    ):
+        errors.append("setup action must inspect $HOME/.cache/prek before saving cache")
+
+    save = steps_by_name.get("Save prek cache")
+    save_with = _as_dict(save.get("with")) if save is not None else None
+    save_uses = save.get("uses") if save is not None else None
+    expected_save_if = (
+        "inputs.cache == 'true' && inputs.initialize == 'true' "
+        "&& steps.prek-cache.outputs.cache-hit != 'true' "
+        "&& steps.prek-cache-state.outputs.populated == 'true'"
+    )
+    save_ok = all(
+        (
+            save is not None and save.get("if") == expected_save_if,
+            isinstance(save_uses, str) and save_uses.startswith("actions/cache/save@"),
+            save_with is not None and save_with.get("path") == "~/.cache/prek",
+            save_with is not None
+            and save_with.get("key") == "${{ steps.prek-cache.outputs.cache-primary-key }}",
+        ),
+    )
+    if not save_ok:
+        errors.append("setup action must save ~/.cache/prek under restore step's primary key")
+    return errors
+
+
+def _validate_setup_action_text(text: str) -> list[str]:
+    """Parse and validate `.github/actions/setup/action.yml` against all ticket 09 invariants.
+
+    Returns:
+        List of all validation error messages (empty when valid).
+    """
+    try:
+        parsed = parse_yaml(text)
+    except YamlParseError as exc:
+        return [f"invalid YAML: {exc}"]
+
+    doc = _as_dict(parsed)
+    if doc is None:
+        return ["setup action root must be a YAML mapping"]
+
+    errors = [
+        *_validate_external_action_pins(text, doc),
+        *_validate_no_secrets_or_tokens(doc, "setup action"),
+    ]
+
+    inputs = _as_dict(doc.get("inputs"))
+    for key in ("cache", "initialize"):
+        inp = _as_dict(inputs.get(key)) if inputs is not None else None
+        if inp is None or inp.get("default") != "true":
+            errors.append(f"setup action input {key!r} must default to 'true'")
+
+    runs = _as_dict(doc.get("runs"))
+    if runs is None or runs.get("using") != "composite":
+        errors.append("setup action must use 'runs: using: composite'")
+        return errors
+
+    steps = _as_step_list(runs.get("steps"))
+    if steps is None:
+        errors.append("setup action must define a steps sequence")
+        return errors
+
+    errors.extend(_validate_no_run_expressions(steps, "setup action"))
+    for idx, step in enumerate(steps, start=1):
+        if "continue-on-error" in step:
+            errors.append(f"setup action step {idx} must not declare 'continue-on-error'")
+
+    steps_by_name = {
+        str(step["name"]): step for step in steps if isinstance(step.get("name"), str)
+    }
+    errors.extend(_validate_setup_uv_and_just(steps_by_name))
+    errors.extend(_validate_setup_prek_and_init(steps_by_name))
+    return errors
 
 
 def _unpin_external_action(text: str, action_repo: str) -> str:
@@ -281,534 +754,6 @@ def _remove_yaml_step(text: str, step_name: str) -> str:
     return pattern.sub("", text)
 
 
-def _parse_gate_matrix_legs(gate_body: str) -> list[str]:
-    """Extract `<os>-py<python-version>` identifiers from `gate`'s matrix definition.
-
-    Returns:
-        Ordered list of matrix leg identifiers.
-    """
-    return [
-        f"{match.group('os')}-py{match.group('py')}"
-        for match in MATRIX_PAIR_RE.finditer(gate_body)
-    ]
-
-
-def _parse_expected_legs(check_body: str) -> list[str]:
-    """Extract expected leg identifiers declared in the `check` job's `EXPECTED_LEGS`.
-
-    Returns:
-        List of expected leg names, or empty list if not declared.
-    """
-    match = EXPECTED_LEGS_RE.search(check_body)
-    if match is None:
-        return []
-    return match.group("legs").split()
-
-
-def _parse_needs(job_body: str) -> list[str]:
-    """Parse `needs:` from a job block supporting scalar, flow list, and block list forms.
-
-    Returns:
-        List of job IDs named in `needs:`.
-    """
-    flow_match = re.search(r"^    needs:\s*\[([^\]]+)\]\s*$", job_body, re.MULTILINE)
-    if flow_match is not None:
-        return [
-            item.strip().strip("'\"") for item in flow_match.group(1).split(",") if item.strip()
-        ]
-    scalar_match = re.search(
-        r"^    needs:\s*([A-Za-z_][A-Za-z0-9_-]*)\s*$",
-        job_body,
-        re.MULTILINE,
-    )
-    if scalar_match is not None:
-        return [scalar_match.group(1)]
-    block_match = re.search(
-        r"^    needs:\s*\n(?P<items>(?:      -\s*[A-Za-z_][A-Za-z0-9_-]*\s*\n)+)",
-        job_body,
-        re.MULTILINE,
-    )
-    if block_match is not None:
-        return re.findall(
-            r"^\s*-\s*([A-Za-z_][A-Za-z0-9_-]*)\s*$",
-            block_match.group("items"),
-            re.MULTILINE,
-        )
-    return []
-
-
-def _extract_verify_script(text: str) -> str:
-    """Extract the dedented bash script from `check`'s verification step.
-
-    Returns:
-        Dedented shell script body ready for execution under `bash -c`.
-    """
-    match = VERIFY_STEP_RUN_RE.search(text)
-    assert match is not None, "could not locate check verification script in ci.yml"
-    raw_lines = match.group("script").splitlines()
-    non_empty = [line for line in raw_lines if line.strip()]
-    min_indent = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
-    return "\n".join(line[min_indent:] if len(line) >= min_indent else "" for line in raw_lines)
-
-
-def _validate_external_action_pins(text: str) -> list[str]:
-    """Verify every external `uses:` reference is pinned to a 40-char SHA with a version tag.
-
-    Returns:
-        Validation error messages for any unpinned or uncommented external action.
-    """
-    errors: list[str] = []
-    targets: list[str] = []
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
-        if raw_line.lstrip().startswith("#"):
-            continue
-        match = USES_PIN_RE.match(raw_line)
-        if match is None:
-            continue
-        target, trailing = match.group(1), match.group(2)
-        if target.startswith("./"):
-            continue
-        targets.append(target)
-        if not SHA_USES_RE.match(target):
-            errors.append(f"line {line_no}: external action {target!r} is not pinned to a 40-SHA")
-        if not VERSION_COMMENT_RE.search(trailing):
-            errors.append(
-                f"line {line_no}: external action {target!r} is missing a '# vX.Y.Z' comment",
-            )
-    if not targets:
-        errors.append("expected at least one pinned external action")
-    return errors
-
-
-def _validate_no_secrets_or_tokens(body: str, label: str) -> list[str]:
-    """Ensure neither repository secrets nor explicit GitHub tokens are referenced.
-
-    Returns:
-        Validation error messages for any forbidden secret or token reference.
-    """
-    return [
-        f"{label} must not reference secrets or tokens ({pattern.pattern})"
-        for pattern in FORBIDDEN_SECRET_PATTERNS
-        if pattern.search(body)
-    ]
-
-
-def _validate_ci_triggers_and_security(body: str, jobs: dict[str, str]) -> list[str]:
-    """Check CI triggers, permissions, secrets, concurrency, and every checkout step.
-
-    Returns:
-        Validation error messages for any violated workflow-level rule.
-    """
-    concurrency_blocks = re.findall(r"^\s*concurrency:\s*$", body, re.MULTILINE)
-    has_single_top_concurrency = len(concurrency_blocks) == 1 and bool(
-        re.search(r"^concurrency:\s*$", body, re.MULTILINE),
-    )
-    checks = (
-        (
-            bool(re.search(r"^\s*pull_request:\s*$", body, re.MULTILINE)),
-            "workflow must trigger on pull_request",
-        ),
-        (
-            bool(
-                re.search(
-                    r"^\s*push:\s*\n\s*branches:\s*\[['\"]main['\"]\]\s*$",
-                    body,
-                    re.MULTILINE,
-                ),
-            ),
-            "workflow must trigger on push to main",
-        ),
-        (
-            bool(re.search(r"^permissions:\s*\n  contents:\s*read\s*$", body, re.MULTILINE)),
-            "workflow must declare read-only 'permissions: contents: read'",
-        ),
-        (
-            not re.search(r":\s*write\b", body),
-            "workflow must not grant write permissions",
-        ),
-        (
-            has_single_top_concurrency,
-            "workflow must declare a single top-level concurrency block",
-        ),
-        (
-            bool(
-                re.search(
-                    r"^  group:\s*ci-\$\{\{\s*github\.workflow\s*\}\}-"
-                    r"\$\{\{\s*github\.event_name == 'pull_request' && github\.ref \|\| "
-                    r"github\.run_id\s*\}\}\s*$",
-                    body,
-                    re.MULTILINE,
-                ),
-            ),
-            "concurrency group must isolate non-pull-request runs via github.run_id",
-        ),
-        (
-            bool(
-                re.search(
-                    r"^  cancel-in-progress:\s*"
-                    r"\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}\s*$",
-                    body,
-                    re.MULTILINE,
-                ),
-            ),
-            "concurrency must cancel in-progress runs only on pull_request",
-        ),
-    )
-    errors = [msg for ok, msg in checks if not ok]
-    errors.extend(_validate_no_secrets_or_tokens(body, "workflow"))
-    for job_name, job_text in jobs.items():
-        errors.extend(
-            f"job {job_name!r} checkout step must set persist-credentials: false"
-            for step in _extract_steps(_strip_yaml_comments(job_text))
-            if re.search(r"\buses:\s*actions/checkout@", step)
-            and not re.search(r"^\s+persist-credentials:\s*false\s*$", step, re.MULTILINE)
-        )
-    return errors
-
-
-def _validate_ci_gate_matrix(gate_body: str) -> list[str]:
-    """Check `gate`'s matrix legs and `fail-fast: false`.
-
-    Returns:
-        Validation error messages for missing or duplicate matrix legs.
-    """
-    errors: list[str] = []
-    if not re.search(r"^\s+fail-fast:\s*false\s*$", gate_body, re.MULTILINE):
-        errors.append("gate matrix strategy must set fail-fast: false")
-    matrix_legs = _parse_gate_matrix_legs(gate_body)
-    if len(matrix_legs) != len(set(matrix_legs)):
-        errors.append("gate matrix contains duplicate os/python-version entries")
-    for os_name, py_ver in EXPECTED_MATRIX:
-        leg = f"{os_name}-py{py_ver}"
-        if leg not in matrix_legs:
-            errors.append(f"gate matrix missing {os_name} with Python {py_ver}")
-    return errors
-
-
-def _step_name(step: str) -> str:
-    """Extract the `- name:` value from a step block.
-
-    Returns:
-        Step display name, or empty string if unnamed.
-    """
-    first_line = step.splitlines()[0] if step else ""
-    match = re.match(r"^\s*-\s*name:\s*(.+?)\s*$", first_line)
-    return match.group(1) if match is not None else ""
-
-
-def _validate_gate_run_commands(gate_text: str) -> list[str]:
-    """Verify `gate` runs only `just check`, no direct tools, and never edits `.python-version`.
-
-    Returns:
-        Validation error messages for disallowed commands in `gate` `run:` blocks.
-    """
-    errors: list[str] = []
-    for line_no, run_content in _extract_run_blocks(gate_text):
-        if re.search(r"(?<![A-Za-z0-9_])\.python-version\b", run_content):
-            errors.append(
-                f"line {line_no}: gate must not reference or edit .python-version directly",
-            )
-        errors.extend(
-            f"line {line_no}: gate must not call {tool!r} directly outside just check"
-            for tool in DISALLOWED_DIRECT_CI_TOOLS
-            if re.search(rf"\b{re.escape(tool)}\b", run_content)
-        )
-        errors.extend(
-            f"line {line_no}: gate must run 'just check', not 'just {just_call.group(1)}'"
-            for just_call in re.finditer(r"\bjust\s+([A-Za-z0-9_-]+)", run_content)
-            if just_call.group(1) != "check"
-        )
-    return errors
-
-
-def _validate_ci_gate_job(gate_text: str) -> list[str]:
-    """Check CI `gate` matrix, ordered steps, no bypasses, `just check`, and leg signal upload.
-
-    Returns:
-        Validation error messages for any violated `gate` job invariant.
-    """
-    gate_body = _strip_yaml_comments(gate_text)
-    errors = _validate_ci_gate_matrix(gate_body)
-    errors.extend(_validate_gate_run_commands(gate_text))
-
-    steps = _extract_steps(gate_body)
-    step_names = tuple(_step_name(step) for step in steps)
-    if step_names != EXPECTED_GATE_STEP_NAMES:
-        errors.append(
-            f"gate steps must match {EXPECTED_GATE_STEP_NAMES!r}, found {step_names!r}",
-        )
-        return errors
-
-    for name, step in zip(step_names, steps, strict=True):
-        if re.search(r"^\s+if:\s*", step, re.MULTILINE):
-            errors.append(f"gate step {name!r} must not declare an 'if:' condition")
-        if re.search(r"^\s+continue-on-error:\s*true\s*$", step, re.MULTILINE):
-            errors.append(f"gate step {name!r} must not set continue-on-error: true")
-
-    _, setup_step, check_step, record_step, upload_step = steps
-    step_checks = (
-        (
-            bool(
-                re.search(
-                    r"uses:\s*\./\.github/actions/setup\s*\n"
-                    r"\s+with:\s*\n"
-                    r"\s+python-version:\s*\$\{\{\s*matrix\.python-version\s*\}\}\s*$",
-                    setup_step,
-                    re.MULTILINE,
-                ),
-            ),
-            "gate setup step must invoke ./.github/actions/setup with matrix.python-version",
-        ),
-        (
-            bool(re.search(r"^\s+run:\s*just check\s*$", check_step, re.MULTILINE)),
-            "gate check step must run 'just check'",
-        ),
-        (
-            "printf '%s\\n' \"gate-ok-${LEG_OS}-py${LEG_PYTHON}\" "
-            '> "${SIGNAL_DIR}/gate-ok-${LEG_OS}-py${LEG_PYTHON}"' in record_step,
-            "gate record step must write gate-ok-<os>-py<python> into SIGNAL_DIR",
-        ),
-        (
-            bool(
-                re.search(
-                    r"uses:\s*actions/upload-artifact@[0-9a-f]{40}[^\n]*\n"
-                    r"\s+with:\s*\n"
-                    r"\s+name:\s*gate-ok-\$\{\{\s*matrix\.os\s*\}\}-"
-                    r"py\$\{\{\s*matrix\.python-version\s*\}\}\s*\n"
-                    r"\s+path:\s*\$\{\{\s*runner\.temp\s*\}\}/"
-                    r"gate-ok-\$\{\{\s*matrix\.os\s*\}\}-"
-                    r"py\$\{\{\s*matrix\.python-version\s*\}\}\s*\n"
-                    r"\s+if-no-files-found:\s*error\s*\n"
-                    r"\s+overwrite:\s*true\s*\n",
-                    upload_step,
-                    re.MULTILINE,
-                ),
-            ),
-            "gate upload step must upload per-leg signal with error-on-missing and overwrite",
-        ),
-    )
-    errors.extend(msg for ok, msg in step_checks if not ok)
-    return errors
-
-
-def _validate_check_expected_legs(check_body: str, gate_body: str) -> list[str]:
-    """Compare `check`'s `EXPECTED_LEGS` against `gate`'s declared matrix legs.
-
-    Returns:
-        Validation error messages if `EXPECTED_LEGS` is missing, duplicated, or out of sync.
-    """
-    matrix_legs = _parse_gate_matrix_legs(gate_body)
-    expected_legs = _parse_expected_legs(check_body)
-    if not expected_legs:
-        return ["check job must declare EXPECTED_LEGS"]
-    if len(expected_legs) != len(set(expected_legs)):
-        return ["check job EXPECTED_LEGS contains duplicate entries"]
-    if sorted(expected_legs) != sorted(matrix_legs):
-        msg = (
-            "check job EXPECTED_LEGS does not match gate matrix: "
-            f"expected={sorted(expected_legs)} matrix={sorted(matrix_legs)}"
-        )
-        return [msg]
-    return []
-
-
-def _validate_ci_check_job(check_text: str, gate_body: str) -> list[str]:
-    """Check summary `check` job enforces `needs.*.result` and every expected matrix leg.
-
-    Returns:
-        Validation error messages for any violated `check` job invariant.
-    """
-    check_body = _strip_yaml_comments(check_text)
-    download_re = re.compile(
-        r"-\s*name:\s*Download gate leg signals\s*\n"
-        r"\s+if:\s*always\(\)\s*\n"
-        r"\s+uses:\s*actions/download-artifact@[0-9a-f]{40}[^\n]*\n"
-        r"\s+with:\s*\n"
-        r"\s+pattern:\s*gate-ok-\*\s*\n"
-        r"\s+path:\s*\$\{\{\s*runner\.temp\s*\}\}/gate-signals\s*\n"
-        r"\s+merge-multiple:\s*true\s*$",
-        re.MULTILINE,
-    )
-    verify_step_re = re.compile(
-        r"-\s*name:\s*Verify every expected job and matrix leg succeeded\s*\n"
-        r"\s+if:\s*always\(\)\s*$",
-        re.MULTILINE,
-    )
-    checks = (
-        (
-            bool(re.search(r"^    name:\s*check\s*$", check_body, re.MULTILINE)),
-            "check job must set name: check",
-        ),
-        ("gate" in _parse_needs(check_body), "check job must include 'gate' in needs"),
-        (
-            bool(re.search(r"^    if:\s*always\(\)\s*$", check_body, re.MULTILINE)),
-            "check job must set job-level 'if: always()'",
-        ),
-        (
-            bool(download_re.search(check_body)),
-            "check job must download gate-ok-* artifacts under if: always()",
-        ),
-        (
-            bool(verify_step_re.search(check_body)),
-            "check verification step must evaluate under if: always()",
-        ),
-        (
-            bool(
-                re.search(
-                    rf"^\s+{re.escape(HAS_BAD_RESULT_LINE)}\s*$",
-                    check_body,
-                    re.MULTILINE,
-                ),
-            ),
-            "check job must compute HAS_BAD_RESULT with '||' across failure, cancelled, skipped",
-        ),
-    )
-    errors = [msg for ok, msg in checks if not ok]
-    errors.extend(
-        "check steps must not set continue-on-error: true"
-        for step in _extract_steps(check_body)
-        if re.search(r"^\s+continue-on-error:\s*true\s*$", step, re.MULTILINE)
-    )
-    errors.extend(_validate_check_expected_legs(check_body, gate_body))
-    return errors
-
-
-def _validate_ci_workflow_text(text: str) -> list[str]:
-    """Check ticket 09 invariants against a CI workflow YAML document.
-
-    Returns:
-        List of all validation error messages (empty when valid).
-    """
-    body = _strip_yaml_comments(text)
-    jobs = _extract_jobs(text)
-    errors = [
-        *_validate_external_action_pins(text),
-        *_find_run_block_expressions(text),
-        *_validate_ci_triggers_and_security(body, jobs),
-    ]
-    gate_text = jobs.get("gate")
-    check_text = jobs.get("check")
-    if gate_text is None:
-        errors.append("workflow must define a 'gate' job")
-    else:
-        errors.extend(_validate_ci_gate_job(gate_text))
-    if check_text is None:
-        errors.append("workflow must define a 'check' job")
-    elif gate_text is not None:
-        errors.extend(_validate_ci_check_job(check_text, _strip_yaml_comments(gate_text)))
-    return errors
-
-
-def _validate_setup_action_text(text: str) -> list[str]:
-    """Check ticket 09 invariants against the composite setup action YAML.
-
-    Returns:
-        List of all validation error messages (empty when valid).
-    """
-    body = _strip_yaml_comments(text)
-    restore_step_re = re.compile(
-        r"-\s*name:\s*Restore prek cache\s*\n"
-        r"\s+id:\s*prek-cache\s*\n"
-        r"\s+if:\s*inputs\.cache == 'true' && inputs\.initialize == 'true'\s*\n"
-        r"\s+uses:\s*actions/cache/restore@[0-9a-f]{40}[^\n]*\n"
-        r"\s+with:\s*\n"
-        r"\s+path:\s*~/\.cache/prek\s*\n"
-        r"\s+key:\s*[^\n]*runner\.os[^\n]*runner\.arch[^\n]*inputs\.python-version"
-        r"[^\n]*\.pre-commit-\*\.yaml[^\n]*Justfile[^\n]*pyproject\.toml[^\n]*uv\.lock"
-        r"[^\n]*scripts/\*\.py[^\n]*scripts/\*\.sh",
-        re.MULTILINE,
-    )
-    populated_step_re = re.compile(
-        r"-\s*name:\s*Check whether prek cache was populated\s*\n"
-        r"\s+id:\s*prek-cache-state\s*\n"
-        r"\s+if:\s*inputs\.cache == 'true' && inputs\.initialize == 'true'\s*\n"
-        r"\s+shell:\s*bash\s*\n"
-        r"\s+run:\s*\|\s*\n"
-        r'\s+if \[ -d "\$HOME/\.cache/prek" \] '
-        r'&& \[ -n "\$\(ls -A "\$HOME/\.cache/prek"\)" \]; then',
-        re.MULTILINE,
-    )
-    save_step_re = re.compile(
-        r"-\s*name:\s*Save prek cache\s*\n"
-        r"\s+if:\s*inputs\.cache == 'true' && inputs\.initialize == 'true' "
-        r"&& steps\.prek-cache\.outputs\.cache-hit != 'true' "
-        r"&& steps\.prek-cache-state\.outputs\.populated == 'true'\s*\n"
-        r"\s+uses:\s*actions/cache/save@[0-9a-f]{40}[^\n]*\n"
-        r"\s+with:\s*\n"
-        r"\s+path:\s*~/\.cache/prek\s*\n"
-        r"\s+key:\s*\$\{\{\s*steps\.prek-cache\.outputs\.cache-primary-key\s*\}\}",
-        re.MULTILINE,
-    )
-    uv_step_re = re.compile(
-        r"-\s*name:\s*Set up uv\s*\n"
-        r"\s+uses:\s*astral-sh/setup-uv@[0-9a-f]{40}[^\n]*\n"
-        r"\s+with:\s*\n"
-        r"\s+version:\s*['\"]\d+\.\d+\.\d+['\"]\s*\n"
-        r"\s+python-version:\s*\$\{\{\s*inputs\.python-version\s*\}\}\s*\n"
-        r"\s+enable-cache:\s*\$\{\{\s*inputs\.cache == 'true'\s*\}\}\s*\n"
-        r"\s+cache-dependency-glob:\s*uv\.lock\s*$",
-        re.MULTILINE,
-    )
-    cache_default_re = re.compile(
-        r"^  cache:\s*\n(?:    [^\n]+\n){1,5}    default:\s*['\"]true['\"]\s*$",
-        re.MULTILINE,
-    )
-    init_default_re = re.compile(
-        r"^  initialize:\s*\n(?:    [^\n]+\n){1,5}    default:\s*['\"]true['\"]\s*$",
-        re.MULTILINE,
-    )
-    checks = (
-        (
-            bool(re.search(r"^runs:\s*\n  using:\s*composite\s*$", body, re.MULTILINE)),
-            "setup action must use 'using: composite'",
-        ),
-        (bool(cache_default_re.search(body)), "setup action cache input must default to 'true'"),
-        (
-            bool(init_default_re.search(body)),
-            "setup action initialize input must default to 'true'",
-        ),
-        (
-            bool(uv_step_re.search(body)),
-            "setup action must pin uv, set UV_PYTHON via python-version, and key cache on uv.lock",
-        ),
-        (
-            bool(re.search(r"uv tool install rust-just==\d+\.\d+\.\d+\b", body)),
-            "setup action must install rust-just at an exact pinned version",
-        ),
-        (
-            'uv tool dir --bin >> "$GITHUB_PATH"' in body,
-            "setup action must prepend uv tool bin dir to GITHUB_PATH",
-        ),
-        (
-            'echo "PREK_HOME=$HOME/.cache/prek" >> "$GITHUB_ENV"' in body,
-            "setup action must pin PREK_HOME outside the repository worktree",
-        ),
-        (
-            bool(restore_step_re.search(body)),
-            "setup action must restore ~/.cache/prek keyed on runner, python, hooks, and scripts",
-        ),
-        (
-            bool(re.search(r"^\s*run:\s*just initialize\s*$", body, re.MULTILINE)),
-            "setup action must run 'just initialize'",
-        ),
-        (
-            bool(populated_step_re.search(body)),
-            "setup action must inspect $HOME/.cache/prek before saving cache",
-        ),
-        (
-            bool(save_step_re.search(body)),
-            "setup action must save ~/.cache/prek under the restore step's primary key",
-        ),
-    )
-    errors = [
-        *_validate_external_action_pins(text),
-        *_find_run_block_expressions(text),
-        *_validate_no_secrets_or_tokens(body, "setup action"),
-    ]
-    errors.extend(msg for ok, msg in checks if not ok)
-    return errors
-
-
 def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
     """Build negative-control mutations derived from a healthy CI workflow.
 
@@ -819,9 +764,8 @@ def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
         ("write-permission", healthy.replace("contents: read", "contents: write")),
         (
             "persist-credentials",
-            healthy.replace("persist-credentials: false", "persist-credentials: true"),
+            healthy.replace("persist-credentials: false", "persist-credentials: true", 1),
         ),
-        ("fail-fast-true", healthy.replace("fail-fast: false", "fail-fast: true")),
         (
             "cancel-on-main",
             healthy.replace(
@@ -838,87 +782,134 @@ def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
         ),
         ("check-not-always", healthy.replace("\n    if: always()\n", "\n    if: success()\n")),
         (
-            "download-not-always",
+            "check-step-not-always",
             healthy.replace(
-                "      - name: Download gate leg signals\n        if: always()\n",
-                "      - name: Download gate leg signals\n        if: success()\n",
+                "      - name: Fail unless every needed job succeeded\n        if: always()\n",
+                "      - name: Fail unless every needed job succeeded\n        if: success()\n",
             ),
         ),
-        (
-            "verify-not-always",
-            healthy.replace(
-                "      - name: Verify every expected job and matrix leg succeeded\n"
-                "        if: always()\n",
-                "      - name: Verify every expected job and matrix leg succeeded\n"
-                "        if: success()\n",
-            ),
-        ),
-        ("has-bad-result-and", healthy.replace(" || ", " && ")),
+        ("has-non-success-and", healthy.replace(" || ", " && ")),
         ("drop-cancelled-check", healthy.replace("'cancelled'", "'success'")),
         ("drop-skipped-check", healthy.replace("'skipped'", "'success'")),
         ("drop-failure-check", healthy.replace("'failure'", "'success'")),
+        ("drop-arm64-from-needs", healthy.replace("      - linux-aarch64-py315\n", "")),
         (
-            "drop-arm64-leg",
+            "rebind-arm64-runner-to-macos",
+            healthy.replace("    runs-on: ubuntu-24.04-arm\n", "    runs-on: macos-latest\n"),
+        ),
+        (
+            "rebind-py314-runner-to-macos",
+            healthy.replace("    runs-on: ubuntu-latest\n", "    runs-on: macos-latest\n", 1),
+        ),
+        (
+            "rebind-macos-runner-to-ubuntu",
+            healthy.replace("    runs-on: macos-latest\n", "    runs-on: ubuntu-latest\n"),
+        ),
+        (
+            "rebind-py314-to-py315",
+            healthy.replace("python-version: '3.14'", "python-version: '3.15'"),
+        ),
+        (
+            "unbound-matrix-runs-on",
             healthy.replace(
-                "          - os: ubuntu-24.04-arm\n            python-version: '3.15'\n",
-                "",
+                "    runs-on: ubuntu-24.04-arm\n",
+                "    runs-on: ${{ matrix.os }}\n",
             ),
         ),
         (
-            "drop-expected-arm64-leg",
-            healthy.replace("            ubuntu-24.04-arm-py3.15\n", ""),
-        ),
-        ("direct-pytest", healthy.replace("run: just check", "run: uv run --frozen pytest")),
-        ("just-subrecipe", healthy.replace("run: just check", "run: just py-test")),
-        (
-            "gate-continue-on-error",
+            "step-continue-on-error-true",
             healthy.replace(
                 "      - name: Run full check\n        run: just check\n",
                 "      - name: Run full check\n        continue-on-error: true\n"
                 "        run: just check\n",
+                1,
             ),
         ),
+        (
+            "step-continue-on-error-expr",
+            healthy.replace(
+                "      - name: Run full check\n        run: just check\n",
+                "      - name: Run full check\n        continue-on-error: ${{ true }}\n"
+                "        run: just check\n",
+                1,
+            ),
+        ),
+        (
+            "step-continue-on-error-always-expr",
+            healthy.replace(
+                "      - name: Run full check\n        run: just check\n",
+                "      - name: Run full check\n        continue-on-error: ${{ always() }}\n"
+                "        run: just check\n",
+                1,
+            ),
+        ),
+        (
+            "step-continue-on-error-false",
+            healthy.replace(
+                "      - name: Run full check\n        run: just check\n",
+                "      - name: Run full check\n        continue-on-error: false\n"
+                "        run: just check\n",
+                1,
+            ),
+        ),
+        (
+            "job-continue-on-error-true",
+            healthy.replace(
+                "  linux-x86_64-py314:\n",
+                "  linux-x86_64-py314:\n    continue-on-error: true\n",
+            ),
+        ),
+        (
+            "job-continue-on-error-expr",
+            healthy.replace(
+                "  linux-x86_64-py314:\n",
+                "  linux-x86_64-py314:\n"
+                "    continue-on-error: ${{ github.event_name == 'pull_request' }}\n",
+            ),
+        ),
+        (
+            "check-job-continue-on-error",
+            healthy.replace("  check:\n", "  check:\n    continue-on-error: ${{ true }}\n"),
+        ),
+        (
+            "check-step-continue-on-error",
+            healthy.replace(
+                "      - name: Fail unless every needed job succeeded\n",
+                "      - name: Fail unless every needed job succeeded\n"
+                "        continue-on-error: ${{ true }}\n",
+            ),
+        ),
+        (
+            "gate-job-conditional-if",
+            healthy.replace(
+                "  linux-x86_64-py314:\n",
+                "  linux-x86_64-py314:\n    if: github.event_name != 'pull_request'\n",
+            ),
+        ),
+        (
+            "gate-step-conditional-if",
+            healthy.replace(
+                "      - name: Run full check\n",
+                "      - name: Run full check\n        if: always()\n",
+                1,
+            ),
+        ),
+        ("direct-pytest", healthy.replace("run: just check", "run: uv run --frozen pytest", 1)),
+        ("just-subrecipe", healthy.replace("run: just check", "run: just py-test", 1)),
         (
             "edit-python-version-file",
             healthy.replace(
                 "run: just check",
                 "run: echo 3.14 > .python-version && just check",
+                1,
             ),
-        ),
-        (
-            "record-signal-always-before-env",
-            healthy.replace(
-                "      - name: Record leg success signal\n",
-                "      - name: Record leg success signal\n        if: always()\n",
-            ),
-        ),
-        (
-            "record-signal-always-after-env",
-            healthy.replace(
-                "        run: printf '%s\\n'",
-                "        if: always()\n        run: printf '%s\\n'",
-            ),
-        ),
-        (
-            "upload-signal-always-after-with",
-            healthy.replace(
-                "          retention-days: 1\n",
-                "          retention-days: 1\n        if: always()\n",
-            ),
-        ),
-        (
-            "upload-ignore-missing",
-            healthy.replace("if-no-files-found: error", "if-no-files-found: ignore"),
-        ),
-        (
-            "download-no-merge",
-            healthy.replace("merge-multiple: true", "merge-multiple: false"),
         ),
         (
             "run-expr-injection-inline",
             healthy.replace(
                 "run: just check",
                 "run: echo ${{ github.head_ref }} && just check",
+                1,
             ),
         ),
         (
@@ -934,6 +925,7 @@ def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
             healthy.replace(
                 "        run: just check\n",
                 "        run:\n          echo ${{ github.head_ref }}\n",
+                1,
             ),
         ),
         (
@@ -941,6 +933,7 @@ def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
             healthy.replace(
                 "run: just check",
                 "env:\n          TOK: ${{ secrets.NPM_TOKEN }}\n        run: just check",
+                1,
             ),
         ),
         (
@@ -948,6 +941,7 @@ def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
             healthy.replace(
                 "run: just check",
                 "env:\n          TOK: ${{ secrets['NPM_TOKEN'] }}\n        run: just check",
+                1,
             ),
         ),
         (
@@ -955,6 +949,7 @@ def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
             healthy.replace(
                 "run: just check",
                 "env:\n          DUMP: ${{ toJSON(secrets) }}\n        run: just check",
+                1,
             ),
         ),
         (
@@ -962,11 +957,29 @@ def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
             healthy.replace(
                 "run: just check",
                 "env:\n          GITHUB_TOKEN: ${{ github.token }}\n        run: just check",
+                1,
+            ),
+        ),
+        (
+            "reintroduce-upload-artifact",
+            healthy.replace(
+                "      - name: Run full check\n        run: just check\n",
+                "      - name: Run full check\n        run: just check\n"
+                "      - name: Upload signal\n"
+                "        uses: actions/upload-artifact@"
+                "cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n",
+                1,
+            ),
+        ),
+        (
+            "duplicate-yaml-key",
+            healthy.replace(
+                "    timeout-minutes: 30\n",
+                "    timeout-minutes: 30\n    timeout-minutes: 10\n",
+                1,
             ),
         ),
         ("unpin-checkout", _unpin_external_action(healthy, "actions/checkout")),
-        ("unpin-upload", _unpin_external_action(healthy, "actions/upload-artifact")),
-        ("unpin-download", _unpin_external_action(healthy, "actions/download-artifact")),
     )
 
 
@@ -1013,6 +1026,13 @@ def _setup_action_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
         ("unpin-cache-restore", _unpin_external_action(healthy, "actions/cache/restore")),
         ("unpin-cache-save", _unpin_external_action(healthy, "actions/cache/save")),
         (
+            "step-continue-on-error-expr",
+            healthy.replace(
+                "    - name: Initialize worktree\n",
+                "    - name: Initialize worktree\n      continue-on-error: ${{ true }}\n",
+            ),
+        ),
+        (
             "pass-github-token-to-init",
             healthy.replace(
                 "run: just initialize",
@@ -1038,14 +1058,14 @@ def _setup_action_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
 
 
 def test_ci_workflow_meets_contract() -> None:
-    """`.github/workflows/ci.yml` satisfies all ticket 09 security, matrix, and check rules."""
+    """`.github/workflows/ci.yml` satisfies all ticket 09 security, runner, and check rules."""
     assert CI_WORKFLOW.is_file(), f"missing {CI_WORKFLOW}"
     errors = _validate_ci_workflow_text(CI_WORKFLOW.read_text(encoding="utf-8"))
     assert errors == [], "\n".join(errors)
 
 
 def test_ci_workflow_validator_catches_regressions() -> None:
-    """Negative controls prove CI validation rejects weakened permissions, matrix, or signals."""
+    """Negative controls prove CI validation rejects runner drift, continue-on-error, and leaks."""
     healthy = CI_WORKFLOW.read_text(encoding="utf-8")
     for label, mutated in _ci_workflow_mutations(healthy):
         assert mutated != healthy, f"mutation {label!r} did not alter workflow"
@@ -1059,10 +1079,9 @@ def test_ci_workflow_allows_simulated_renovate_pin_bump() -> None:
     assert bumped != healthy
     assert _validate_ci_workflow_text(bumped) == []
 
-    for repo in ("actions/checkout", "actions/upload-artifact", "actions/download-artifact"):
-        unpinned = _unpin_external_action(bumped, repo)
-        assert unpinned != bumped
-        assert _validate_ci_workflow_text(unpinned)
+    unpinned = _unpin_external_action(bumped, "actions/checkout")
+    assert unpinned != bumped
+    assert _validate_ci_workflow_text(unpinned)
 
 
 def test_ci_workflow_allows_future_jobs_and_enforces_checkout_safety() -> None:
@@ -1071,12 +1090,7 @@ def test_ci_workflow_allows_future_jobs_and_enforces_checkout_safety() -> None:
     extra_job = (
         "  image:\n"
         "    name: image\n"
-        "    strategy:\n"
-        "      matrix:\n"
-        "        include:\n"
-        "          - os: ubuntu-latest\n"
-        "            python-version: '3.15'\n"
-        "    runs-on: ${{ matrix.os }}\n"
+        "    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - name: Check out for container image coverage\n"
         "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
@@ -1085,19 +1099,25 @@ def test_ci_workflow_allows_future_jobs_and_enforces_checkout_safety() -> None:
         "      - name: Build and smoke image\n"
         "        run: just image-smoke\n\n"
     )
-    flow_needs = healthy.replace("  check:\n", f"{extra_job}  check:\n").replace(
-        "    needs: [gate]\n",
-        "    needs: [gate, image]\n",
-    )
-    assert _validate_ci_workflow_text(flow_needs) == []
-
-    block_needs = flow_needs.replace(
-        "    needs: [gate, image]\n",
-        "    needs:\n      - gate\n      - image\n",
+    block_needs = healthy.replace("  check:\n", f"{extra_job}  check:\n").replace(
+        "      - macos-arm64-py315\n",
+        "      - macos-arm64-py315\n      - image\n",
     )
     assert _validate_ci_workflow_text(block_needs) == []
 
-    unsafe_checkout = flow_needs.replace(
+    flow_needs = block_needs.replace(
+        "    needs:\n"
+        "      - linux-x86_64-py314\n"
+        "      - linux-x86_64-py315\n"
+        "      - linux-aarch64-py315\n"
+        "      - macos-arm64-py315\n"
+        "      - image\n",
+        "    needs: [linux-x86_64-py314, linux-x86_64-py315, "
+        "linux-aarch64-py315, macos-arm64-py315, image]\n",
+    )
+    assert _validate_ci_workflow_text(flow_needs) == []
+
+    unsafe_checkout = block_needs.replace(
         "      - name: Check out for container image coverage\n"
         "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
         "        with:\n"
@@ -1107,6 +1127,18 @@ def test_ci_workflow_allows_future_jobs_and_enforces_checkout_safety() -> None:
     )
     assert _validate_ci_workflow_text(unsafe_checkout)
 
+    future_job_coe = block_needs.replace(
+        "  image:\n",
+        "  image:\n    continue-on-error: ${{ true }}\n",
+    )
+    assert _validate_ci_workflow_text(future_job_coe)
+
+    future_step_coe = block_needs.replace(
+        "      - name: Build and smoke image\n",
+        "      - name: Build and smoke image\n        continue-on-error: ${{ true }}\n",
+    )
+    assert _validate_ci_workflow_text(future_step_coe)
+
 
 def test_setup_action_meets_contract_and_matches_repo_pins() -> None:
     """`.github/actions/setup/action.yml` meets contract and matches repo uv/Python pins."""
@@ -1115,24 +1147,28 @@ def test_setup_action_meets_contract_and_matches_repo_pins() -> None:
     errors = _validate_setup_action_text(text)
     assert errors == [], "\n".join(errors)
 
+    doc = _as_dict(parse_yaml(text))
+    assert doc is not None
+    runs = _as_dict(doc.get("runs"))
+    assert runs is not None
+    steps = _as_step_list(runs.get("steps"))
+    assert steps is not None
+    uv_step = next(step for step in steps if step.get("name") == "Set up uv")
+    uv_with = _as_dict(uv_step.get("with"))
+    assert uv_with is not None
+
     pyproject = tomllib.loads(PYPROJECT_TOML.read_text(encoding="utf-8"))
     required_uv = pyproject["tool"]["uv"]["required-version"]
     assert isinstance(required_uv, str)
     assert required_uv.startswith("==")
     expected_uv = required_uv.removeprefix("==").strip()
-    assert re.search(
-        rf"^\s*version:\s*['\"]{re.escape(expected_uv)}['\"]\s*$",
-        text,
-        re.MULTILINE,
-    )
+    assert uv_with.get("version") == expected_uv
 
-    expected_py = PYTHON_VERSION_FILE.read_text(encoding="utf-8").strip()
-    assert re.search(
-        rf"^\s*python-version:\s*\n(?:[^\n]*\n){{1,4}}\s*default:\s*['\"]"
-        rf"{re.escape(expected_py)}['\"]\s*$",
-        text,
-        re.MULTILINE,
-    )
+    inputs = _as_dict(doc.get("inputs"))
+    assert inputs is not None
+    py_input = _as_dict(inputs.get("python-version"))
+    assert py_input is not None
+    assert py_input.get("default") == PYTHON_VERSION_FILE.read_text(encoding="utf-8").strip()
 
 
 def test_setup_action_validator_catches_regressions() -> None:
@@ -1180,56 +1216,52 @@ async def _run_verify_script(script: str, env: dict[str, str]) -> tuple[int, str
 
 
 @pytest.mark.anyio
-async def test_check_summary_verification_script_enforces_results_and_leg_signals(
-    tmp_path: Path,
-) -> None:
-    """The `check` job's bash script passes only when results and every leg signal are valid."""
-    ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
-    script = _extract_verify_script(ci_text)
-    expected_legs = _parse_gate_matrix_legs(_strip_yaml_comments(_extract_jobs(ci_text)["gate"]))
-    assert expected_legs
+async def test_check_summary_verification_script_enforces_needs_results() -> None:
+    """The `check` job's bash script passes only when every needed job result is `success`."""
+    doc = _as_dict(parse_yaml(CI_WORKFLOW.read_text(encoding="utf-8")))
+    assert doc is not None
+    jobs = _as_dict(doc.get("jobs"))
+    assert jobs is not None
+    check = _as_dict(jobs.get("check"))
+    assert check is not None
+    steps = _as_step_list(check.get("steps"))
+    assert steps is not None
+    script = steps[0].get("run")
+    assert isinstance(script, str)
 
-    signal_dir = tmp_path / "signals"
-    await anyio.Path(signal_dir).mkdir()
-    for leg in expected_legs:
-        await anyio.Path(signal_dir / f"gate-ok-{leg}").write_text(
-            f"gate-ok-{leg}\n",
-            encoding="utf-8",
-        )
-
-    base_env = isolated_git_env(
-        {
-            "NEEDED_RESULTS": "success",
-            "HAS_BAD_RESULT": "false",
-            "SIGNAL_DIR": str(signal_dir),
-            "EXPECTED_LEGS": "\n".join(expected_legs) + "\n",
-        },
-    )
-
-    rc, err = await _run_verify_script(script, base_env)
-    assert rc == 0, err
-
-    rc, err = await _run_verify_script(
+    ok_rc, ok_err = await _run_verify_script(
         script,
-        {**base_env, "NEEDED_RESULTS": "failure", "HAS_BAD_RESULT": "true"},
+        isolated_git_env(
+            {"NEEDED_RESULTS": "success success success success", "HAS_NON_SUCCESS": "false"},
+        ),
     )
-    assert rc != 0
-    assert "required job did not succeed" in err
+    assert ok_rc == 0, ok_err
 
-    rc, _ = await _run_verify_script(script, {**base_env, "NEEDED_RESULTS": ""})
-    assert rc != 0
+    for bad_status in ("failure", "cancelled", "skipped"):
+        rc, err = await _run_verify_script(
+            script,
+            isolated_git_env(
+                {
+                    "NEEDED_RESULTS": f"success {bad_status} success success",
+                    "HAS_NON_SUCCESS": "true",
+                },
+            ),
+        )
+        assert rc != 0
+        assert "required job did not succeed" in err
 
-    dropped_leg = expected_legs[-1]
-    dropped_file = anyio.Path(signal_dir / f"gate-ok-{dropped_leg}")
-    await dropped_file.unlink()
-    rc, err = await _run_verify_script(script, base_env)
-    assert rc != 0
-    assert dropped_leg in err
+    empty_rc, _ = await _run_verify_script(
+        script,
+        isolated_git_env({"NEEDED_RESULTS": "", "HAS_NON_SUCCESS": "false"}),
+    )
+    assert empty_rc != 0
 
-    await dropped_file.write_text("gate-ok-tampered\n", encoding="utf-8")
-    rc, err = await _run_verify_script(script, base_env)
-    assert rc != 0
-    assert dropped_leg in err
+    unexpected_rc, unexpected_err = await _run_verify_script(
+        script,
+        isolated_git_env({"NEEDED_RESULTS": "success unknown", "HAS_NON_SUCCESS": "false"}),
+    )
+    assert unexpected_rc != 0
+    assert "unexpected non-success result" in unexpected_err
 
 
 @pytest.mark.anyio
