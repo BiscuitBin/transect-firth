@@ -12,7 +12,7 @@ Run `just initialize` once in a fresh clone or worktree to prepare everything `j
 
 `Justfile` is the single interface for project tasks. Run `just --list` (or read [Justfile](Justfile)) for the current recipes instead of relying on a copy here.
 
-"Done" means `just check` passes. `just check` runs offline, stops at the first failure, and fails if any step changes `HEAD`, the git index, or any tracked or non-ignored file. Checks never modify files; use `just format` (and any repair recipe listed by `just --list`) for automatic fixes. Never weaken, skip, or disable a check to make it pass.
+"Done" means `just check` passes. `just check` runs offline, stops at the first failure, and compares snapshots after each step, failing if any difference remains in `HEAD`, the git index, or any tracked or non-ignored file. Checks must leave protected files alone; use `just format` (and any repair recipe listed by `just --list`) for automatic fixes. Never weaken, skip, or disable a check to make it pass.
 
 ## Worktrees, tickets, and scratch space
 

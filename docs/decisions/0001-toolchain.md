@@ -11,7 +11,7 @@ Accepted
 ## Decision
 
 - **Environment and packaging:** `uv` manages Python interpreters, per-worktree `.venv` directories, and `uv.lock`. Its exact version is pinned under `[tool.uv] required-version` in `pyproject.toml` and verified by `scripts/check_uv_version.sh` and `scripts/check.py`. `hatchling` (exact-pinned in `[build-system]`) builds the `src/transect_firth/` package.
-- **Task runner and gate:** `just` (`Justfile`) is the single task interface. `just initialize` prepares a worktree via POSIX `scripts/initialize.sh`, and `just check` runs gate recipes offline (`UV_OFFLINE=1`, `uv run --frozen`) through `scripts/check.py`, stopping on the first failure or any mutation to `HEAD`, the git index, or tracked/non-ignored files.
+- **Task runner and gate:** `just` (`Justfile`) is the single task interface. `just initialize` prepares a worktree via POSIX `scripts/initialize.sh`, and `just check` runs gate recipes offline (`UV_OFFLINE=1`, `uv run --frozen`) through `scripts/check.py`, stopping on the first failure or any difference remaining after a step in `HEAD`, the git index, or tracked/non-ignored files.
 - **Commit hooks:** `prek` is the commit-hook runner (configured in bootstrap ticket 05, which also selects and pins `taplo` and updates this record with that choice), running report-only checks on commit and across the whole repository during `just check`.
 - **Python quality tools:** `ruff` (linter preview enabled, `ALL` selected) handles linting and formatting, `mypy` runs in strict mode (no secondary type checker such as pyright, basedpyright, or ty), and `pytest` with the `anyio` plugin runs the test suite on both `asyncio` and `trio`.
 

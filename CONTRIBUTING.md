@@ -30,9 +30,9 @@ Run `just --list` to view all available recipes.
 just check
 ```
 
-`just check` verifies the `uv` version and runs every check recipe listed in [Justfile](Justfile) in order, offline (`UV_OFFLINE=1`), stopping at the first failure. Before running, [scripts/check.py](scripts/check.py) snapshots `HEAD`, the git index, and every tracked and non-ignored untracked file; if any step modifies the worktree or index, `just check` fails. Pre-existing uncommitted edits are allowed as long as checks leave them unchanged.
+`just check` verifies the `uv` version and runs every check recipe listed in [Justfile](Justfile) in order, offline (`UV_OFFLINE=1`) with inherited `PYTEST_*` overrides cleared so the full suite runs, stopping at the first failure. Before running, [scripts/check.py](scripts/check.py) snapshots `HEAD`, the git index, and every tracked and non-ignored untracked file and compares snapshots after each step; if any difference remains in the worktree or index, `just check` fails. Pre-existing uncommitted edits are allowed as long as checks leave them unchanged.
 
-Checks never modify files. To apply automatic Python lint fixes and formatting, run:
+Checks must leave protected files alone. To apply automatic Python lint fixes and formatting, run:
 
 ```sh
 just format
