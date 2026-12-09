@@ -650,7 +650,7 @@ def test_audit_workflow_validator_catches_regressions() -> None:
 
 
 def test_audit_workflow_allows_simulated_renovate_pin_bump() -> None:
-    """Valid Renovate action SHA/tag bumps still pass while unpinned refs fail."""
+    """Valid Renovate action SHA/tag bumps still pass while unpinned refs and mutations fail."""
     healthy = AUDIT_WORKFLOW.read_text(encoding="utf-8")
     ci_healthy = CI_WORKFLOW.read_text(encoding="utf-8")
     bumped = _bump_external_action_pins(healthy)
@@ -660,3 +660,9 @@ def test_audit_workflow_allows_simulated_renovate_pin_bump() -> None:
     unpinned = _unpin_external_action(bumped, "actions/checkout")
     assert unpinned != bumped
     assert _validate_audit_workflow_text(unpinned, ci_healthy)
+
+    for label, mutated in _audit_workflow_mutations(bumped):
+        assert mutated != bumped, f"mutation {label!r} did not alter bumped audit workflow"
+        assert _validate_audit_workflow_text(mutated, ci_healthy), (
+            f"mutation {label!r} escaped validation after Renovate bump"
+        )

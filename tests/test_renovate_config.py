@@ -257,37 +257,84 @@ def _check_top_level_policy(data: dict[str, object]) -> list[str]:
     ]
 
 
-def _check_lychee_extract_rule(rules: list[dict[str, object]]) -> list[str]:
-    """Verify `packageRules` strips `lychee-` from `lycheeverse/lychee` hook tags cleanly.
+def _check_prek_versioning_rules(rules: list[dict[str, object]]) -> list[str]:
+    """Verify `prek-hook` defaults to semver + strict `vX.Y.Z` tags, with scoped overrides.
 
     Returns:
-        Validation error messages if lychee tag extraction is missing or overly broad.
+        Validation error messages for missing or misordered `prek-hook` packageRules.
     """
-    lychee_extract_rules = [
-        rule
-        for rule in rules
-        if "lycheeverse/lychee" in _as_str_list(rule.get("matchPackageNames"))
-        and isinstance(rule.get("extractVersion"), str)
-    ]
-    if not lychee_extract_rules:
-        return ["packageRules must strip 'lychee-' prefix on lycheeverse/lychee hook tags"]
-    extract_pat = re.compile(
-        _re2_to_python_regex(str(lychee_extract_rules[0]["extractVersion"])),
-    )
     errors: list[str] = []
-    match_ok = extract_pat.search("lychee-v0.24.2")
-    if match_ok is None or match_ok.group("version") != "v0.24.2":
-        errors.append("lychee extractVersion must map 'lychee-v0.24.2' to 'v0.24.2'")
-    errors.extend(
-        f"lychee extractVersion must ignore tag {rejected!r}"
-        for rejected in ("lychee-lib-v0.24.2", "nightly", "v0.15.1")
-        if extract_pat.search(rejected) is not None
+    default_idx: int | None = None
+    shellcheck_idx: int | None = None
+    lychee_idx: int | None = None
+
+    for idx, rule in enumerate(rules):
+        if _as_str_list(rule.get("matchManagers")) != ["custom.regex"] or _as_str_list(
+            rule.get("matchDepTypes")
+        ) != ["prek-hook"]:
+            continue
+        pkgs = _as_str_list(rule.get("matchPackageNames"))
+        if (
+            not pkgs
+            and rule.get("versioning") == "semver"
+            and isinstance(
+                rule.get("extractVersion"),
+                str,
+            )
+        ):
+            default_idx = idx
+            pat = re.compile(_re2_to_python_regex(str(rule["extractVersion"])))
+            for accepted in ("v8.30.1", "v0.11.0.1"):
+                matched = pat.search(accepted)
+                if matched is None or matched.group("version") != accepted:
+                    errors.append(f"prek-hook default extractVersion must accept {accepted!r}")
+            errors.extend(
+                f"prek-hook default extractVersion must reject {rejected!r}"
+                for rejected in ("v1.8.0-rc.1", "v0.11.0.1-1", "1.54.0", "20260101")
+                if pat.search(rejected) is not None
+            )
+        elif pkgs == ["shellcheck-py/shellcheck-py"] and rule.get("versioning") == "loose":
+            shellcheck_idx = idx
+        elif pkgs == ["lycheeverse/lychee"] and isinstance(rule.get("extractVersion"), str):
+            lychee_idx = idx
+            pat = re.compile(_re2_to_python_regex(str(rule["extractVersion"])))
+            matched = pat.search("lychee-v0.24.2")
+            if matched is None or matched.group("version") != "v0.24.2":
+                errors.append("lychee extractVersion must map 'lychee-v0.24.2' to 'v0.24.2'")
+            errors.extend(
+                f"lychee extractVersion must ignore tag {rejected!r}"
+                for rejected in ("lychee-lib-v0.24.2", "lychee-v0.25.0-rc.1", "nightly", "v0.15.1")
+                if pat.search(rejected) is not None
+            )
+
+    order_checks = (
+        (
+            default_idx is not None,
+            "packageRules must set default semver + strict extractVersion for prek-hook",
+        ),
+        (
+            shellcheck_idx is not None,
+            "packageRules must scope loose versioning to shellcheck-py/shellcheck-py",
+        ),
+        (
+            lychee_idx is not None,
+            "packageRules must strip 'lychee-' prefix on lycheeverse/lychee prek-hook tags",
+        ),
+        (
+            default_idx is None or shellcheck_idx is None or default_idx < shellcheck_idx,
+            "shellcheck-py loose override must appear after default prek-hook rule",
+        ),
+        (
+            default_idx is None or lychee_idx is None or default_idx < lychee_idx,
+            "lychee extractVersion override must appear after default prek-hook rule",
+        ),
     )
+    errors.extend(msg for ok, msg in order_checks if not ok)
     return errors
 
 
 def _check_package_rules(data: dict[str, object]) -> list[str]:
-    """Validate `packageRules` for manual `requires-python`, lychee tag extraction, and grouping.
+    """Validate `packageRules` for manual pins, prek-hook tag rules, and grouping.
 
     Returns:
         Validation error messages for missing or unsafe `packageRules`.
@@ -303,11 +350,21 @@ def _check_package_rules(data: dict[str, object]) -> list[str]:
         if rule.get("enabled") is False
         for dep_type in _as_str_list(rule.get("matchDepTypes"))
     }
+    github_runner_disabled = any(
+        rule.get("enabled") is False
+        and _as_str_list(rule.get("matchManagers")) == ["github-actions"]
+        and "github-runner" in _as_str_list(rule.get("matchDepTypes"))
+        for rule in rules
+    )
 
     checks = (
         (
             "requires-python" in disabled_dep_types,
             "packageRules must disable 'requires-python' so Python floor is manual",
+        ),
+        (
+            github_runner_disabled,
+            "packageRules must disable 'github-runner' so CI runner OS labels stay manual",
         ),
         (
             not any(rule.get("automerge") is True for rule in rules),
@@ -338,12 +395,12 @@ def _check_package_rules(data: dict[str, object]) -> list[str]:
             for rule in rules
         )
     )
-    errors.extend(_check_lychee_extract_rule(rules))
+    errors.extend(_check_prek_versioning_rules(rules))
     return errors
 
 
 def _validate_custom_manager_shape(manager: dict[str, object]) -> list[str]:
-    """Validate RE2 compatibility, strategy, capture fields, and template vars of a customManager.
+    """Validate RE2 compatibility, root anchoring, capture fields, and template vars.
 
     Returns:
         Validation error messages for malformed or non-RE2 regex managers.
@@ -356,6 +413,10 @@ def _validate_custom_manager_shape(manager: dict[str, object]) -> list[str]:
     strategy = manager.get("matchStringsStrategy", "any")
     checks = (
         (bool(file_patterns), "customManager must declare non-empty managerFilePatterns"),
+        (
+            all(pat.startswith("/^") and pat.endswith("$/") for pat in file_patterns),
+            f"managerFilePatterns must anchor at repo root (/^...$/): {file_patterns!r}",
+        ),
         (bool(match_strings), "customManager must declare non-empty matchStrings"),
         (
             strategy in {"any", "combination", "recursive"},
@@ -453,6 +514,11 @@ def _check_prek_managers(managers: list[dict[str, object]], repo_root: Path) -> 
 
     mgr = prek_mgrs[0]
     errors: list[str] = []
+    if "versioningTemplate" in mgr or "extractVersionTemplate" in mgr:
+        errors.append(
+            "prek-hook customManager must leave versioning/extractVersion to packageRules "
+            "so per-package overrides apply cleanly",
+        )
     template = mgr.get("autoReplaceStringTemplate")
     if not isinstance(template, str) or "{{{newDigest}}} # {{{newValue}}}" not in template:
         errors.append(
@@ -684,6 +750,21 @@ def _policy_mutations(healthy: dict[str, object]) -> list[tuple[str, dict[str, o
     drop_req_py = copy.deepcopy(healthy)
     cast("list[object]", drop_req_py["packageRules"]).pop(0)
 
+    drop_runner = copy.deepcopy(healthy)
+    drop_runner["packageRules"] = [
+        rule
+        for rule in cast("list[dict[str, object]]", drop_runner["packageRules"])
+        if "github-runner" not in _as_str_list(rule.get("matchDepTypes"))
+    ]
+
+    drop_lychee_deptype = copy.deepcopy(healthy)
+    for rule in cast("list[dict[str, object]]", drop_lychee_deptype["packageRules"]):
+        if "lycheeverse/lychee" in _as_str_list(rule.get("matchPackageNames")) and isinstance(
+            rule.get("extractVersion"),
+            str,
+        ):
+            rule.pop("matchDepTypes", None)
+
     rule_automerge = copy.deepcopy(healthy)
     cast("list[object]", rule_automerge["packageRules"]).append(
         {"matchPackageNames": ["ruff"], "automerge": True},
@@ -723,6 +804,8 @@ def _policy_mutations(healthy: dict[str, object]) -> list[tuple[str, dict[str, o
         ("disable-pep621", with_top("disabledManagers", value=["pep621"])),
         ("disable-github-actions", with_top("disabledManagers", value=["github-actions"])),
         ("drop-requires-python-disable", drop_req_py),
+        ("drop-github-runner-disable", drop_runner),
+        ("drop-lychee-match-deptypes", drop_lychee_deptype),
         ("rule-enables-automerge", rule_automerge),
     ]
 
@@ -750,6 +833,18 @@ def _custom_manager_mutations(healthy: dict[str, object]) -> list[tuple[str, dic
         if mgr.get("depNameTemplate") != "rust-just"
     ]
     mutations.append(("drop-rust-just", drop_just))
+
+    prek_loose = copy.deepcopy(healthy)
+    for mgr in cast("list[dict[str, object]]", prek_loose["customManagers"]):
+        if mgr.get("depTypeTemplate") == "prek-hook":
+            mgr["versioningTemplate"] = "loose"
+    mutations.append(("prek-manager-hardcoded-loose", prek_loose))
+
+    unanchored = copy.deepcopy(healthy)
+    cast("list[dict[str, object]]", unanchored["customManagers"])[0]["managerFilePatterns"] = [
+        "/(^|/)pyproject\\.toml$/",
+    ]
+    mutations.append(("unanchored-file-pattern", unanchored))
 
     bad_template = copy.deepcopy(healthy)
     cast("list[dict[str, object]]", bad_template["customManagers"])[0][

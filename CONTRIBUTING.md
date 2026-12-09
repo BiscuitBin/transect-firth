@@ -62,7 +62,7 @@ Automated dependency updates arrive through [Renovate](renovate.json) on an earl
 - GitHub Actions commit digests across `.github/`;
 - the pinned `rust-just` version in [.github/actions/setup/action.yml](.github/actions/setup/action.yml).
 
-`requires-python` in [pyproject.toml](pyproject.toml) and [.python-version](.python-version) are moved by hand only ([decision 0002](docs/decisions/0002-python-floor.md)). When Renovate opens an update PR for `lycheeverse/lychee` or `tamasfe/taplo`, update the pinned archive and binary SHA-256 checksums in [scripts/install_hooks.py](scripts/install_hooks.py) on that PR before merging so `just initialize` and CI verification succeed.
+`requires-python` in [pyproject.toml](pyproject.toml), [.python-version](.python-version) ([decision 0002](docs/decisions/0002-python-floor.md)), and GitHub-hosted runner OS labels in [.github/workflows/ci.yml](.github/workflows/ci.yml) (`github-runner`, such as `ubuntu-24.04-arm`) are moved by hand only. When Renovate opens an update PR for `lycheeverse/lychee` or `tamasfe/taplo`, update the pinned archive and binary SHA-256 checksums in [scripts/install_hooks.py](scripts/install_hooks.py) on that PR before merging so `just initialize` and CI verification succeed.
 
 To update Python dependencies manually, edit [pyproject.toml](pyproject.toml), then run `just lock` (requires network) followed by `just sync` and `just check`. Never edit [uv.lock](uv.lock) by hand. See [decision 0003](docs/decisions/0003-dependency-pinning-policy.md) and [decision 0009](docs/decisions/0009-vulnerability-audit-and-renovate.md) for the pinning and update policy.
 
