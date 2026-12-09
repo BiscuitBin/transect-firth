@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for prek hook configuration, worktree-safe installation, and text hygiene."""
 
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -38,6 +39,30 @@ MUTATING_BUILTIN_IDS = frozenset(
         "mixed-line-ending",
         "trailing-whitespace",
     },
+)
+
+REQUIRED_REPORT_HOOK_IDS = (
+    "gitleaks",
+    "detect-private-key",
+    "check-added-large-files",
+    "check-case-conflict",
+    "check-executables-have-shebangs",
+    "check-json",
+    "check-jsonc",
+    "check-merge-conflict",
+    "check-shebang-scripts-are-executable",
+    "check-toml",
+    "check-yaml",
+    "py-lint",
+    "py-typecheck",
+    "toml-check",
+    "editorconfig-checker",
+    "markdownlint-cli2",
+    "typos",
+    "verify-lychee",
+    "lychee",
+    "shellcheck",
+    "actionlint",
 )
 
 
@@ -119,17 +144,6 @@ def _prek_bin() -> Path:
     """
     candidate = Path(sys.executable).parent / "prek"
     assert candidate.is_file(), f"prek not found beside {sys.executable}"
-    return candidate
-
-
-def _taplo_bin() -> Path:
-    """Locate the installed `taplo` binary beside the active test interpreter.
-
-    Returns:
-        Path to the `taplo` executable.
-    """
-    candidate = Path(sys.executable).parent / "taplo"
-    assert candidate.is_file(), f"taplo not found beside {sys.executable}"
     return candidate
 
 
@@ -293,6 +307,15 @@ def _build_lychee_tarball(target: str, binary_bytes: bytes) -> bytes:
     return buf.getvalue()
 
 
+def _build_taplo_gzip(binary_bytes: bytes) -> bytes:
+    """Build an in-memory `.gz` matching upstream taplo CLI release archive layout.
+
+    Returns:
+        Gzip-compressed payload bytes.
+    """
+    return gzip.compress(binary_bytes, mtime=0)
+
+
 class _FakeHttpResponse:
     """Small hand-written HTTPS stream fake implementing `HttpStreamResponse`."""
 
@@ -359,6 +382,40 @@ class _FakeHttpsOpener:
         return _FakeHttpResponse(resolved_url, self._body)
 
 
+class _TimeoutHttpsOpener:
+    """Small hand-written URL opener fake raising `TimeoutError` during download."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def open(
+        self,
+        request: urllib.request.Request,
+        *,
+        timeout: float,
+    ) -> _FakeHttpResponse:
+        """Simulate a network timeout during HTTPS download.
+
+        Raises:
+            TimeoutError: Always raised to test error wrapping.
+        """
+        assert request.full_url.startswith("https://")
+        assert timeout > 0
+        self.calls += 1
+        msg = "simulated download timeout"
+        raise TimeoutError(msg)
+
+
+def _make_fake_github_token(parts: tuple[str, ...]) -> tuple[str, str]:
+    """Assemble a synthetic GitHub PAT at runtime so test source never embeds a literal token.
+
+    Returns:
+        Tuple of `(full_token, body)`.
+    """
+    body = "".join(parts)
+    return ("gh" + "p_" + body, body)
+
+
 @pytest.mark.parametrize("filename", [".pre-commit-config.yaml", ".pre-commit-fix.yaml"])
 def test_third_party_hooks_are_pinned_to_commit_shas(filename: str) -> None:
     """Every third-party hook repo in prek configs uses a 40-hex SHA and `# vX.Y.Z` comment."""
@@ -380,7 +437,7 @@ def test_third_party_hooks_are_pinned_to_commit_shas(filename: str) -> None:
 
 
 def test_check_config_ordering_fail_fast_and_text_configs() -> None:
-    """Check config fails fast, runs secret scanning first, and preserves required configs."""
+    """Check config fails fast, runs secret scanning first, and preserves all required hooks."""
     raw_lines = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8").splitlines()
     non_comment_lines = [line for line in raw_lines if not line.lstrip().startswith("#")]
     text = "\n".join(non_comment_lines)
@@ -390,13 +447,21 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
         assert excluded in text
     for hook_id in MUTATING_BUILTIN_IDS:
         assert f"id: {hook_id}" not in text
+    for required_id in REQUIRED_REPORT_HOOK_IDS:
+        assert f"id: {required_id}" in text
+
     assert "--write-changes" not in text
     assert "args: [--force-exclude]" in text
+    assert "args: [--maxkb=768, --enforce-all]" in text
+    assert "args: [--assume-in-merge]" in text
+    assert "env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML" in text
     assert r"files: ^(.*\.pyi?|ruff\.toml|scripts/ruff\.toml)$" in text
     assert r"files: ^(.*\.pyi?|mypy\.ini)$" in text
     assert r"files: ^\.github/workflows/.*\.ya?ml$" in text
-    for required_id in ("gitleaks", "detect-private-key", "verify-lychee", "lychee", "toml-check"):
-        assert f"id: {required_id}" in text
+
+    # gitleaks must not filter to `types: [text]` (NUL-byte files must still be scanned).
+    gitleaks_slice = text[text.index("id: gitleaks") : text.index("repo: builtin")]
+    assert "types: [text]" not in gitleaks_slice
 
     # Secret scans must run before source-printing hooks and verify-lychee before lychee.
     assert text.index("id: gitleaks") < text.index("id: py-lint")
@@ -404,16 +469,28 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     assert text.index("id: gitleaks") < text.index("id: typos")
     assert text.index("id: verify-lychee") < text.index("id: lychee")
 
-    # taplo.toml stays verbatim without a [schema] section; markdownlint omits globs.
+    # HOOK_COMMAND clears PYTHONPATH, PYTHONSTARTUP, and GITLEAKS_CONFIG* overrides.
+    mod = _load_install_hooks_module()
+    for cleared in (
+        "-u VIRTUAL_ENV",
+        "-u UV_PROJECT_ENVIRONMENT",
+        "-u PYTHONPATH",
+        "-u PYTHONSTARTUP",
+        "-u GITLEAKS_CONFIG",
+        "-u GITLEAKS_CONFIG_TOML",
+    ):
+        assert cleared in mod.HOOK_COMMAND
+
+    # taplo.toml stays verbatim without [schema]; Justfile fix uses check_toml.py --format.
     taplo_text = (REPO_ROOT / "taplo.toml").read_text(encoding="utf-8")
     assert "[schema]" not in taplo_text
-    assert "scripts/check_toml.py" in (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
+    just_text = (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
+    assert "scripts/check_toml.py" in just_text
+    assert "scripts/check_toml.py --format" in just_text
 
-    md_text = (REPO_ROOT / ".markdownlint-cli2.jsonc").read_text(encoding="utf-8")
-    assert '"globs"' not in md_text
-
-    lychee_text = (REPO_ROOT / "lychee.toml").read_text(encoding="utf-8")
-    assert "cache = false" in lychee_text
+    # markdownlint omits globs; lychee disables caching.
+    assert '"globs"' not in (REPO_ROOT / ".markdownlint-cli2.jsonc").read_text(encoding="utf-8")
+    assert "cache = false" in (REPO_ROOT / "lychee.toml").read_text(encoding="utf-8")
 
     fix_text = (REPO_ROOT / ".pre-commit-fix.yaml").read_text(encoding="utf-8")
     for repair_id in (
@@ -425,28 +502,67 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
         assert f"id: {repair_id}" in fix_text
 
 
-def test_parse_lychee_pin_matches_repo_config() -> None:
-    """`parse_lychee_pin` validates the repo `.pre-commit-config.yaml` SHA and `# vX.Y.Z` tag."""
+def test_parse_lychee_pin_matches_repo_config_and_ignores_comments(tmp_path: Path) -> None:
+    """`parse_lychee_pin` validates `.pre-commit-config.yaml` and ignores commented versions."""
     mod = _load_install_hooks_module()
     rev, version = mod.parse_lychee_pin(REPO_ROOT / ".pre-commit-config.yaml")
     assert COMMIT_SHA_RE.match(rev)
     assert re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", version)
 
+    commented_cfg = tmp_path / ".pre-commit-config.yaml"
+    commented_cfg.write_text(
+        "# LYCHEE_VERSION=9.9.9 in a comment must be ignored\n"
+        "repos:\n"
+        "  - repo: https://github.com/lycheeverse/lychee\n"
+        "    rev: 2bba271688c1abb1503097a064e6c3bc1d1b6a9b # v0.24.2\n"
+        "    hooks:\n"
+        "      - id: lychee\n"
+        "        # LYCHEE_VERSION=8.8.8 also ignored\n"
+        "        args:\n"
+        "          # comment before first arg\n"
+        "          - LYCHEE_VERSION=0.24.2\n"
+        "          - --offline\n",
+        encoding="utf-8",
+    )
+    assert mod.parse_lychee_pin(commented_cfg) == (
+        "2bba271688c1abb1503097a064e6c3bc1d1b6a9b",
+        "0.24.2",
+    )
+
 
 @pytest.mark.parametrize(
-    ("rev_comment", "arg_version", "expected_match"),
+    ("rev_comment", "args_yaml", "expected_match"),
     [
-        ("# v0.24.2", "0.25.0", "must match"),
-        ("# lychee-v0.24.2", "0.24.2", "expected 40-hex rev with `# vX.Y.Z`"),
+        ("# v0.24.2", "        args: [LYCHEE_VERSION=0.25.0, --offline]\n", "must match"),
+        (
+            "# lychee-v0.24.2",
+            "        args: [LYCHEE_VERSION=0.24.2, --offline]\n",
+            "expected 40-hex rev with `# vX.Y.Z`",
+        ),
+        (
+            "# v0.24.2",
+            "        args: [--offline, LYCHEE_VERSION=0.24.2]\n",
+            "first lychee argument",
+        ),
+        (
+            "# v0.24.2",
+            "        args: [LYCHEE_VERSION=0.24.2., --offline]\n",
+            "first lychee argument",
+        ),
+        (
+            "# v0.24.2",
+            "        # LYCHEE_VERSION=0.24.2 only in comment\n        args: [--offline]\n",
+            "first lychee argument",
+        ),
     ],
 )
-def test_parse_lychee_pin_rejects_invalid_comment_or_mismatch(
+def test_parse_lychee_pin_rejects_invalid_comment_position_or_version(
     tmp_path: Path,
     rev_comment: str,
-    arg_version: str,
+    args_yaml: str,
     expected_match: str,
 ) -> None:
-    """`parse_lychee_pin` enforces `# vX.Y.Z` format and exact version agreement."""
+    """`parse_lychee_pin` enforces `# vX.Y.Z`, valid version syntax, and first-arg position."""
     mod = _load_install_hooks_module()
     bad_config = tmp_path / ".pre-commit-config.yaml"
     bad_config.write_text(
@@ -455,7 +571,7 @@ def test_parse_lychee_pin_rejects_invalid_comment_or_mismatch(
         f"    rev: 2bba271688c1abb1503097a064e6c3bc1d1b6a9b {rev_comment}\n"
         "    hooks:\n"
         "      - id: lychee\n"
-        f"        args: [LYCHEE_VERSION={arg_version}, --offline]\n",
+        f"{args_yaml}",
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match=expected_match):
@@ -479,12 +595,10 @@ def test_find_and_verify_warmed_lychee_binary(tmp_path: Path) -> None:
     payload = b"#!/bin/sh\necho lychee\n"
     expected_digest = hashlib.sha256(payload).hexdigest()
 
-    # Missing binary fails verification.
     with pytest.raises(RuntimeError, match="missing"):
         mod.verify_lychee_binary(tmp_path, rev, version, expected_sha256=expected_digest)
 
     binary.write_bytes(payload)
-    # Not executable yet.
     assert mod.find_warmed_lychee_binary(tmp_path, rev, version) is None
     with pytest.raises(RuntimeError, match="missing"):
         mod.verify_lychee_binary(tmp_path, rev, version, expected_sha256=expected_digest)
@@ -495,30 +609,65 @@ def test_find_and_verify_warmed_lychee_binary(tmp_path: Path) -> None:
         mod.verify_lychee_binary(tmp_path, rev, version, expected_sha256=expected_digest) == binary
     )
 
-    # Tampered binary fails digest check.
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         mod.verify_lychee_binary(tmp_path, rev, version, expected_sha256="0" * 64)
 
 
-def test_install_hooks_sanitizes_env_and_rejects_non_https_downloads(tmp_path: Path) -> None:
-    """`install_hooks.py` avoids curl/binstall, strips tokens, and rejects non-HTTPS URLs."""
-    mod = _load_install_hooks_module()
+@pytest.mark.anyio
+async def test_install_hooks_strips_tokens_and_env_from_prek_subprocesses(tmp_path: Path) -> None:
+    """`install_hooks.py` never passes GitHub tokens or foreign venv/git overrides to `prek`."""
     install_text = INSTALL_HOOKS_SCRIPT.read_text(encoding="utf-8")
     assert "cargo-binstall" not in install_text
     assert "curl" not in install_text
 
-    clean_env = mod._env_without_tokens(  # ruff: ignore[private-member-access]  verify internal env sanitization helper directly
-        {
-            "PATH": "/usr/bin",
+    dumped = tmp_path / "prek-env.json"
+    fake_bin_dir = tmp_path / "fake-bin"
+    fake_bin_dir.mkdir()
+    fake_prek = fake_bin_dir / "prek"
+    fake_prek.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"open({str(dumped)!r}, 'w', encoding='utf-8').write(json.dumps(dict(os.environ)))\n"
+        f"print({str(tmp_path / 'cache')!r})\n",
+        encoding="utf-8",
+    )
+    fake_prek.chmod(0o755)
+
+    # Run install_hooks.py through a temporary venv whose sibling `prek` is our env recorder.
+    fake_venv_bin = tmp_path / "venv-bin"
+    fake_venv_bin.mkdir()
+    (fake_venv_bin / "python").symlink_to(sys.executable)
+    (fake_venv_bin / "prek").symlink_to(fake_prek)
+
+    proc = await _run_proc(
+        [str(fake_venv_bin / "python"), str(INSTALL_HOOKS_SCRIPT), "--verify-taplo"],
+        cwd=REPO_ROOT,
+        extra_env={
             "GITHUB_TOKEN": "ghs_secret_do_not_send",
             "GH_TOKEN": "ghp_secret_do_not_send",
-            "VIRTUAL_ENV": "/other/.venv",
-            "UV_PROJECT_ENVIRONMENT": "/other/.venv",
-            "GIT_DIR": "/other/.git",
+            "VIRTUAL_ENV": "/foreign/.venv",
+            "UV_PROJECT_ENVIRONMENT": "/foreign/.venv",
+            "PYTHONPATH": "/foreign/pypath",
+            "PYTHONSTARTUP": "/foreign/startup.py",
         },
     )
-    assert clean_env == {"PATH": "/usr/bin"}
+    assert proc.returncode == 1  # Empty cache fails closed after querying `prek cache dir`.
+    recorded: dict[str, str] = json.loads(dumped.read_text(encoding="utf-8"))
+    for forbidden in (
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "VIRTUAL_ENV",
+        "UV_PROJECT_ENVIRONMENT",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "GIT_DIR",
+    ):
+        assert forbidden not in recorded
 
+
+def test_provision_rejects_non_https_downgrades_and_network_timeouts(tmp_path: Path) -> None:
+    """Release provisioning rejects non-HTTPS URLs/redirects and wraps timeouts cleanly."""
+    mod = _load_install_hooks_module()
     binary_bytes = b"#!/bin/sh\necho lychee-test\n"
     tar_bytes = _build_lychee_tarball("test-target", binary_bytes)
     good_asset = mod.LycheeReleaseAsset(
@@ -529,7 +678,6 @@ def test_install_hooks_sanitizes_env_and_rejects_non_https_downloads(tmp_path: P
     dest = tmp_path / "lychee"
     opener = _FakeHttpsOpener(tar_bytes)
 
-    # Non-HTTPS URL is rejected before opening any connection.
     with pytest.raises(RuntimeError, match="unsupported download URL scheme"):
         mod.provision_lychee_from_url(
             "http://github.com/lycheeverse/lychee/releases/download/lychee.tar.gz",
@@ -539,7 +687,6 @@ def test_install_hooks_sanitizes_env_and_rejects_non_https_downloads(tmp_path: P
         )
     assert opener.requests == []
 
-    # Redirect landing on non-HTTPS URL is rejected before writing binary.
     downgrade_opener = _FakeHttpsOpener(
         tar_bytes,
         final_url="http://downgraded.example/lychee.tar.gz",
@@ -550,6 +697,15 @@ def test_install_hooks_sanitizes_env_and_rejects_non_https_downloads(tmp_path: P
             dest,
             good_asset,
             opener=downgrade_opener,
+        )
+    assert not dest.exists()
+
+    with pytest.raises(RuntimeError, match="failed to download"):
+        mod.provision_lychee_from_url(
+            "https://github.com/lycheeverse/lychee/releases/download/lychee.tar.gz",
+            dest,
+            good_asset,
+            opener=_TimeoutHttpsOpener(),
         )
     assert not dest.exists()
 
@@ -582,7 +738,6 @@ def test_warm_lychee_verifies_archive_and_binary_digests(tmp_path: Path) -> None
     )
     opener = _FakeHttpsOpener(tar_bytes)
 
-    # Wrong archive digest fails before writing binary.
     with pytest.raises(RuntimeError, match="archive SHA-256 mismatch"):
         mod.provision_lychee_from_url(
             url,
@@ -596,7 +751,6 @@ def test_warm_lychee_verifies_archive_and_binary_digests(tmp_path: Path) -> None
         )
     assert not dest.exists()
 
-    # Wrong binary digest fails before writing binary.
     with pytest.raises(RuntimeError, match="binary SHA-256 mismatch"):
         mod.provision_lychee_from_url(
             url,
@@ -610,7 +764,6 @@ def test_warm_lychee_verifies_archive_and_binary_digests(tmp_path: Path) -> None
         )
     assert not dest.exists()
 
-    # Valid digests succeed through warm_lychee and send no Authorization header.
     installed = mod.warm_lychee(
         REPO_ROOT,
         cache_dir,
@@ -627,20 +780,111 @@ def test_warm_lychee_verifies_archive_and_binary_digests(tmp_path: Path) -> None
         assert "authorization" not in {k.lower() for k, _ in req.header_items()}
 
 
+def test_warm_and_verify_taplo_digests_and_corrupt_archive(tmp_path: Path) -> None:
+    """`warm_taplo` verifies gzip and binary SHA-256 digests and wraps corrupt gzip errors."""
+    mod = _load_install_hooks_module()
+    binary_bytes = b"#!/bin/sh\necho taplo-test\n"
+    gz_bytes = _build_taplo_gzip(binary_bytes)
+    good_asset = mod.TaploReleaseAsset(
+        asset_name="taplo-test.gz",
+        archive_sha256=hashlib.sha256(gz_bytes).hexdigest(),
+        binary_sha256=hashlib.sha256(binary_bytes).hexdigest(),
+    )
+
+    cache_dir = tmp_path / "cache"
+    dest = cache_dir / "tools" / "taplo" / mod.TAPLO_VERSION / "taplo"
+    url = f"https://github.com/tamasfe/taplo/releases/download/{mod.TAPLO_VERSION}/taplo-test.gz"
+
+    # Corrupt gzip payload with matching archive hash fails cleanly with RuntimeError.
+    corrupt_gz = b"not-a-valid-gzip-stream"
+    corrupt_asset = mod.TaploReleaseAsset(
+        asset_name="taplo-test.gz",
+        archive_sha256=hashlib.sha256(corrupt_gz).hexdigest(),
+        binary_sha256=good_asset.binary_sha256,
+    )
+    with pytest.raises(RuntimeError, match="failed to decompress taplo archive"):
+        mod.provision_taplo_from_url(url, dest, corrupt_asset, opener=_FakeHttpsOpener(corrupt_gz))
+    assert not dest.exists()
+
+    opener = _FakeHttpsOpener(gz_bytes)
+    with pytest.raises(RuntimeError, match="taplo archive SHA-256 mismatch"):
+        mod.provision_taplo_from_url(
+            url,
+            dest,
+            mod.TaploReleaseAsset(
+                asset_name="taplo-test.gz",
+                archive_sha256="0" * 64,
+                binary_sha256=good_asset.binary_sha256,
+            ),
+            opener=opener,
+        )
+    assert not dest.exists()
+
+    with pytest.raises(RuntimeError, match="taplo binary SHA-256 mismatch"):
+        mod.provision_taplo_from_url(
+            url,
+            dest,
+            mod.TaploReleaseAsset(
+                asset_name="taplo-test.gz",
+                archive_sha256=good_asset.archive_sha256,
+                binary_sha256="f" * 64,
+            ),
+            opener=opener,
+        )
+    assert not dest.exists()
+
+    installed = mod.warm_taplo(cache_dir, download_url=url, asset=good_asset, opener=opener)
+    assert installed == dest
+    assert dest.read_bytes() == binary_bytes
+    assert os.access(dest, os.X_OK)
+    assert mod.verify_taplo_binary(cache_dir, expected_sha256=good_asset.binary_sha256) == dest
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        mod.verify_taplo_binary(cache_dir, expected_sha256="0" * 64)
+
+
 @pytest.mark.anyio
-async def test_verify_lychee_cli_fails_when_binary_missing_or_tampered(tmp_path: Path) -> None:
+async def test_verify_taplo_cli_fails_closed_when_missing_or_tampered(tmp_path: Path) -> None:
+    """`--verify-taplo` and `check_toml.py` fail closed when taplo is missing or altered."""
+    empty_cache = tmp_path / "empty-prek-cache"
+    empty_cache.mkdir()
+
+    taplo_missing = await _run_proc(
+        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(REPO_ROOT)],
+        cwd=REPO_ROOT,
+        extra_env={"PREK_HOME": str(empty_cache)},
+    )
+    assert taplo_missing.returncode == 1
+    assert "missing verified taplo" in (taplo_missing.stdout + taplo_missing.stderr).lower()
+
+    mod = _load_install_hooks_module()
+    taplo_dir = empty_cache / "tools" / "taplo" / mod.TAPLO_VERSION
+    taplo_dir.mkdir(parents=True)
+    bogus_taplo = taplo_dir / "taplo"
+    bogus_taplo.write_text("#!/bin/sh\necho bogus\n", encoding="utf-8")
+    bogus_taplo.chmod(0o755)
+
+    taplo_bad = await _run_proc(
+        [sys.executable, str(INSTALL_HOOKS_SCRIPT), "--verify-taplo"],
+        cwd=REPO_ROOT,
+        extra_env={"PREK_HOME": str(empty_cache)},
+    )
+    assert taplo_bad.returncode == 1
+    assert "sha-256 mismatch" in (taplo_bad.stdout + taplo_bad.stderr).lower()
+
+
+@pytest.mark.anyio
+async def test_verify_lychee_cli_fails_closed_when_missing_or_tampered(tmp_path: Path) -> None:
     """`--verify-lychee` and `verify-lychee` fail closed when lychee is missing or altered."""
     empty_cache = tmp_path / "empty-prek-cache"
     empty_cache.mkdir()
-    proc = await _run_proc(
+    lychee_missing = await _run_proc(
         [sys.executable, str(INSTALL_HOOKS_SCRIPT), "--verify-lychee"],
         cwd=REPO_ROOT,
         extra_env={"PREK_HOME": str(empty_cache)},
     )
-    assert proc.returncode == 1
-    assert "missing verified lychee" in (proc.stdout + proc.stderr).lower()
+    assert lychee_missing.returncode == 1
+    assert "missing verified lychee" in (lychee_missing.stdout + lychee_missing.stderr).lower()
 
-    # Even if a bogus binary exists at the expected cache path, SHA-256 verification fails.
     mod = _load_install_hooks_module()
     rev, version = mod.parse_lychee_pin(REPO_ROOT / ".pre-commit-config.yaml")
     repo_dir = empty_cache / "repos" / "fake-lychee"
@@ -654,15 +898,6 @@ async def test_verify_lychee_cli_fails_when_binary_missing_or_tampered(tmp_path:
     bogus.write_text("#!/bin/sh\necho bogus\n", encoding="utf-8")
     bogus.chmod(0o755)
 
-    mismatch = await _run_proc(
-        [sys.executable, str(INSTALL_HOOKS_SCRIPT), "--verify-lychee"],
-        cwd=REPO_ROOT,
-        extra_env={"PREK_HOME": str(empty_cache)},
-    )
-    assert mismatch.returncode == 1
-    assert "sha-256 mismatch" in (mismatch.stdout + mismatch.stderr).lower()
-
-    # With fail_fast + verify-lychee before lychee, tampered cache stops prek before lychee runs.
     marker = tmp_path / "upstream_ran"
     mini_cfg = (
         "fail_fast: true\n"
@@ -754,7 +989,7 @@ async def test_install_hooks_prepares_before_installing_and_refuses_foreign_hook
     assert shim_foreign.read_text(encoding="utf-8") == foreign_body
     assert not (shim_dir / "hooks" / "pre-commit.legacy").exists()
 
-    # 4. Foreign Git 2.54+ hook config or core.hooksPath must not be overridden.
+    # 4. Foreign Git hook config or core.hooksPath must not be overridden.
     repo_foreign_cfg = await _init_hook_test_repo(tmp_path / "foreign-cfg", "repos: []\n")
     await _provision_worktree_venv(repo_foreign_cfg)
     await _run_git_clean(repo_foreign_cfg, "config", "--local", "hook.custom.event", "pre-commit")
@@ -783,6 +1018,64 @@ async def test_install_hooks_prepares_before_installing_and_refuses_foreign_hook
     assert "core.hooksPath" in (proc_hp.stdout + proc_hp.stderr)
 
 
+@pytest.mark.anyio
+async def test_install_hooks_migrates_stale_prek_shim_and_refuses_hijacked_config(
+    tmp_path: Path,
+) -> None:
+    """Stale `prek` shims migrate cleanly; custom `hook.prek-managed-pre-commit.command` fails."""
+    mod = _load_install_hooks_module()
+    builtin_cfg = "repos:\n  - repo: builtin\n    hooks:\n      - id: check-yaml\n"
+    repo = await _init_hook_test_repo(tmp_path / "migrate-repo", builtin_cfg)
+    await _provision_worktree_venv(repo)
+
+    # Seed a stale prek-marked shim embedding a worktree `.venv` path.
+    stale_shim = repo / ".git" / "hooks" / "pre-commit"
+    stale_shim.write_text(
+        "#!/bin/sh\n"
+        "# File generated by prek: https://github.com/j178/prek\n"
+        "# ID: 182c10f181da4464a3eec51b83331688\n"
+        'exec /stale/worktree/.venv/bin/prek hook-impl --hook-type=pre-commit -- "$@"\n',
+        encoding="utf-8",
+    )
+    stale_shim.chmod(0o755)
+
+    proc = await _run_proc(
+        [sys.executable, str(INSTALL_HOOKS_SCRIPT), "--skip-prepare"],
+        cwd=repo,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    installed = mod.inspect_installed_hook(git_bin(), repo)
+    assert ".venv" not in installed.content
+    if installed.mode == "config":
+        assert not stale_shim.exists()
+    else:
+        assert stale_shim.is_file()
+
+    # A non-prek command stored under `hook.prek-managed-pre-commit.command` is refused.
+    repo_hijacked = await _init_hook_test_repo(tmp_path / "hijacked-cfg", "repos: []\n")
+    await _provision_worktree_venv(repo_hijacked)
+    await _run_git_clean(
+        repo_hijacked,
+        "config",
+        "--local",
+        "hook.prek-managed-pre-commit.event",
+        "pre-commit",
+    )
+    await _run_git_clean(
+        repo_hijacked,
+        "config",
+        "--local",
+        "hook.prek-managed-pre-commit.command",
+        "echo custom-not-prek",
+    )
+    proc_hijack = await _run_proc(
+        [sys.executable, str(INSTALL_HOOKS_SCRIPT), "--skip-prepare"],
+        cwd=repo_hijacked,
+    )
+    assert proc_hijack.returncode != 0
+    assert "foreign command" in (proc_hijack.stdout + proc_hijack.stderr).lower()
+
+
 def _make_pre_254_git_env(wrapper_dir: Path) -> dict[str, str]:
     """Build a clean environment whose `git --version` reports Git 2.50.1 (`< 2.54`).
 
@@ -794,11 +1087,16 @@ def _make_pre_254_git_env(wrapper_dir: Path) -> dict[str, str]:
     wrapper = wrapper_dir / "git"
     wrapper.write_text(
         "#!/bin/sh\n"
+        'prev=""\n'
         'for arg in "$@"; do\n'
-        '  if [ "$arg" = "--version" ] || [ "$arg" = "version" ]; then\n'
-        '    echo "git version 2.50.1"\n'
-        "    exit 0\n"
-        "  fi\n"
+        '  case "$prev" in\n'
+        '    -c|-C) prev=""; continue ;;\n'
+        "  esac\n"
+        '  case "$arg" in\n'
+        '    -c|-C) prev="$arg" ;;\n'
+        '    --version|version) echo "git version 2.50.1"; exit 0 ;;\n'
+        "    *) break ;;\n"
+        "  esac\n"
         "done\n"
         f'exec "{real_git}" "$@"\n',
         encoding="utf-8",
@@ -1067,7 +1365,12 @@ async def test_shared_hook_fails_on_missing_config_when_in_head_or_index(
 
     # Restoring the config re-enables normal hook checks.
     await _run_git_clean(
-        repo, "reset", "HEAD", "--", ".pre-commit-config.yaml", extra_env=extra_env
+        repo,
+        "reset",
+        "HEAD",
+        "--",
+        ".pre-commit-config.yaml",
+        extra_env=extra_env,
     )
     await _run_git_clean(repo, "checkout", "--", ".pre-commit-config.yaml", extra_env=extra_env)
     restored_proc = await _run_git_clean(
@@ -1112,16 +1415,6 @@ async def test_shim_hook_contains_no_worktree_venv_path_and_passes_without_confi
 
     pass_through = await _run_proc([str(shim)], cwd=repo)
     assert pass_through.returncode == 0, pass_through.stdout + pass_through.stderr
-
-
-def _make_fake_github_token(parts: tuple[str, ...]) -> tuple[str, str]:
-    """Assemble a synthetic GitHub PAT at runtime so test source never embeds a literal token.
-
-    Returns:
-        Tuple of `(full_token, body)`.
-    """
-    body = "".join(parts)
-    return ("gh" + "p_" + body, body)
 
 
 def _assert_redacted_before_ruff(result: ProcessResult, token: str, token_body: str) -> None:
@@ -1193,26 +1486,70 @@ async def test_secret_scan_stops_before_ruff_prints_source_excerpts(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_secret_scan_catches_leading_dash_filename(tmp_path: Path) -> None:
-    """`scripts/secret_scan.py` catches secrets inside files whose names begin with `-`."""
+async def test_secret_scan_hardening_dash_nul_staged_and_gitleaks_config(tmp_path: Path) -> None:
+    """`secret_scan.py` catches dash-named, NUL-byte, staged-only secrets and resists overrides."""
     repo = await _init_hook_test_repo(
-        tmp_path / "dash-repo",
+        tmp_path / "hardened-scan-repo",
         (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
     )
+    (repo / ".gitignore").write_text(".venv/\n.env\n", encoding="utf-8")
+    await _run_git_clean(repo, "add", ".gitignore")
+    await _run_git_clean(repo, "commit", "-m", "ignore env")
+
     fake_token, token_body = _make_fake_github_token(
         ("7Q4m", "K9xW", "2pL6", "nR8v", "T5bY", "3cZ1", "dF0h", "J4sK", "8uM2"),
     )
-    (repo / "-dash-leak.txt").write_text(f'TOKEN = "{fake_token}"\n', encoding="utf-8")
+    ignored_token, ignored_body = _make_fake_github_token(
+        ("4mP2", "zK9w", "7qL3", "vN8x", "B5tR", "1yH6", "cW0j", "M4sD", "8eF2"),
+    )
+    (repo / ".env").write_text(f'IGNORED = "{ignored_token}"\n', encoding="utf-8")
 
-    proc = await _run_proc(
+    # 1. With only a gitignored `.env` secret, secret_scan.py passes cleanly.
+    ok_proc = await _run_proc([sys.executable, str(SECRET_SCAN_SCRIPT)], cwd=repo)
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+
+    # 2. Leading-dash filename is caught even with ambient GITLEAKS_CONFIG=/dev/null.
+    dash_file = repo / "-dash-leak.txt"
+    dash_file.write_text(f'TOKEN = "{fake_token}"\n', encoding="utf-8")
+    dash_proc = await _run_proc(
         [sys.executable, str(SECRET_SCAN_SCRIPT)],
         cwd=repo,
+        extra_env={"GITLEAKS_CONFIG": os.devnull, "GITLEAKS_CONFIG_TOML": ""},
     )
-    combined = proc.stdout + proc.stderr
-    assert proc.returncode != 0
-    assert "REDACTED" in combined
-    assert fake_token not in combined
-    assert token_body not in combined
+    dash_out = dash_proc.stdout + dash_proc.stderr
+    assert dash_proc.returncode != 0
+    assert "REDACTED" in dash_out
+    assert fake_token not in dash_out
+    assert token_body not in dash_out
+    assert ".env" not in dash_out
+    assert ignored_body not in dash_out
+    dash_file.unlink()
+
+    # 3. File with NUL bytes is NOT skipped by prek `types: [text]` before reaching gitleaks.
+    nul_file = repo / "utf16-ish.txt"
+    nul_file.write_bytes(f'\x00\x00TOKEN = "{fake_token}"\n'.encode())
+    nul_proc = await _run_proc(
+        [sys.executable, str(SECRET_SCAN_SCRIPT)],
+        cwd=repo,
+        extra_env={"GITLEAKS_CONFIG": os.devnull},
+    )
+    nul_out = nul_proc.stdout + nul_proc.stderr
+    assert nul_proc.returncode != 0
+    assert "REDACTED" in nul_out
+    assert fake_token not in nul_out
+    nul_file.unlink()
+
+    # 4. Secret staged in the Git index then overwritten/deleted on disk is STILL caught.
+    staged_file = repo / "staged-only.txt"
+    staged_file.write_text(f'TOKEN = "{fake_token}"\n', encoding="utf-8")
+    await _run_git_clean(repo, "add", staged_file.name)
+    staged_file.write_text("clean on disk now\n", encoding="utf-8")
+    staged_proc = await _run_proc([sys.executable, str(SECRET_SCAN_SCRIPT)], cwd=repo)
+    staged_out = staged_proc.stdout + staged_proc.stderr
+    assert staged_proc.returncode != 0
+    assert "REDACTED" in staged_out
+    assert fake_token not in staged_out
+    assert token_body not in staged_out
 
 
 @pytest.mark.anyio
@@ -1228,26 +1565,24 @@ async def test_gitleaks_blocks_secret_without_printing_value_or_scanning_ignored
     await _run_git_clean(repo, "add", ".gitignore")
     await _run_git_clean(repo, "commit", "-m", "ignore env")
 
-    staged_parts = ["9X7k", "Q2mW", "4pL8", "nR5v", "T3bY", "6cZ1", "dF0h", "J8sK", "2uM4"]
-    staged_body = "".join(staged_parts)
-    staged_token = "gh" + "p_" + staged_body
-    ignored_parts = ["4mP2", "zK9w", "7qL3", "vN8x", "B5tR", "1yH6", "cW0j", "M4sD", "8eF2"]
-    ignored_body = "".join(ignored_parts)
-    ignored_token = "gh" + "p_" + ignored_body
+    staged_token, staged_body = _make_fake_github_token(
+        ("9X7k", "Q2mW", "4pL8", "nR5v", "T3bY", "6cZ1", "dF0h", "J8sK", "2uM4"),
+    )
+    ignored_token, ignored_body = _make_fake_github_token(
+        ("4mP2", "zK9w", "7qL3", "vN8x", "B5tR", "1yH6", "cW0j", "M4sD", "8eF2"),
+    )
 
     clean = repo / "clean.txt"
     clean.write_text("nothing secret here\n", encoding="utf-8")
     candidate = repo / "leaked.txt"
     candidate.write_text(f'API_TOKEN = "{staged_token}"\n', encoding="utf-8")
-    ignored = repo / ".env"
-    ignored.write_text(f'IGNORED_TOKEN = "{ignored_token}"\n', encoding="utf-8")
+    (repo / ".env").write_text(f'IGNORED_TOKEN = "{ignored_token}"\n', encoding="utf-8")
 
-    # Pass multiple files: gitleaks 8.30.1 only scopes to a single path per call,
-    # so the hook loop must pass one path at a time to avoid scanning `.env`.
+    # Pass multiple files + ambient GITLEAKS_CONFIG=/dev/null: loop passes one file per call.
     proc = await _run_proc(
         [str(_prek_bin()), "run", "gitleaks", "--files", clean.name, candidate.name],
         cwd=repo,
-        extra_env={"UV_OFFLINE": "1"},
+        extra_env={"UV_OFFLINE": "1", "GITLEAKS_CONFIG": os.devnull},
     )
     combined = proc.stdout + proc.stderr
     assert proc.returncode != 0, combined
@@ -1304,46 +1639,52 @@ async def test_typos_reports_without_modifying_file(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_taplo_rejects_bad_formatting_and_duplicate_keys(tmp_path: Path) -> None:
-    """`check_toml.py` ignores document schemas offline while catching format and key errors."""
-    (tmp_path / "taplo.toml").write_text(
+async def test_taplo_check_and_format_isolate_schemas_and_configs(tmp_path: Path) -> None:
+    """`check_toml.py` isolates schemas, `TAPLO_CONFIG`, and parent configs offline."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "taplo.toml").write_text(
         (REPO_ROOT / "taplo.toml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    taplo_env = {
-        "PATH": f"{_taplo_bin().parent}{os.pathsep}{_clean_env()['PATH']}",
-        "TAPLO_CONFIG": str(tmp_path / "nonexistent-ambient-taplo.toml"),
-    }
+    taplo_env = {"TAPLO_CONFIG": str(tmp_path / "nonexistent-ambient-taplo.toml")}
 
     # 1. Valid TOML carrying unreachable `#:schema` and `$schema` directives must pass offline.
-    directive_toml = tmp_path / "with_directive.toml"
+    directive_toml = work / "with_directive.toml"
     directive_toml.write_text(
         '#:schema https://127.0.0.1:1/unreachable-schema.json\nitems = ["a", "b"]\nkey = 1\n',
         encoding="utf-8",
     )
-    field_toml = tmp_path / "with_schema_field.toml"
-    field_toml.write_text(
+    (work / "with_schema_field.toml").write_text(
         '"$schema" = "https://127.0.0.1:1/unreachable-schema-field.json"\nkey = 2\n',
         encoding="utf-8",
     )
     ok_proc = await _run_proc(
-        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(tmp_path)],
+        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(work)],
         cwd=REPO_ROOT,
         extra_env=taplo_env,
     )
     assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
 
-    # 2. Badly formatted schema-bearing TOML is still rejected.
+    # 2. Badly formatted schema-bearing TOML is rejected, then repaired by `--format`.
     directive_toml.write_text(
         '#:schema https://127.0.0.1:1/unreachable-schema.json\nitems = ["a", "b"]\nkey   =   1\n',
         encoding="utf-8",
     )
     fmt_bad = await _run_proc(
-        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(tmp_path)],
+        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(work)],
         cwd=REPO_ROOT,
         extra_env=taplo_env,
     )
     assert fmt_bad.returncode != 0, fmt_bad.stdout + fmt_bad.stderr
+
+    fmt_fix = await _run_proc(
+        [sys.executable, str(CHECK_TOML_SCRIPT), "--format", "--cwd", str(work)],
+        cwd=REPO_ROOT,
+        extra_env=taplo_env,
+    )
+    assert fmt_fix.returncode == 0, fmt_fix.stdout + fmt_fix.stderr
+    assert "key = 1\n" in directive_toml.read_text(encoding="utf-8")
 
     # 3. Duplicate keys in schema-bearing TOML are still rejected by semantic lint.
     directive_toml.write_text(
@@ -1351,7 +1692,7 @@ async def test_taplo_rejects_bad_formatting_and_duplicate_keys(tmp_path: Path) -
         encoding="utf-8",
     )
     dup_bad = await _run_proc(
-        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(tmp_path)],
+        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(work)],
         cwd=REPO_ROOT,
         extra_env=taplo_env,
     )
@@ -1364,11 +1705,24 @@ async def test_taplo_rejects_bad_formatting_and_duplicate_keys(tmp_path: Path) -
         encoding="utf-8",
     )
     syn_bad = await _run_proc(
-        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(tmp_path)],
+        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(work)],
         cwd=REPO_ROOT,
         extra_env=taplo_env,
     )
     assert syn_bad.returncode != 0, syn_bad.stdout + syn_bad.stderr
+
+    # 5. Missing `taplo.toml` uses `--no-auto-config`, ignoring a parent directory's `taplo.toml`.
+    parent = tmp_path / "parent-with-bad-taplo"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    (parent / "taplo.toml").write_text('exclude = ["**/*.toml"]\n', encoding="utf-8")
+    (child / "bad.toml").write_text("key   =   1\n", encoding="utf-8")
+    child_bad = await _run_proc(
+        [sys.executable, str(CHECK_TOML_SCRIPT), "--cwd", str(child)],
+        cwd=REPO_ROOT,
+        extra_env=taplo_env,
+    )
+    assert child_bad.returncode != 0, child_bad.stdout + child_bad.stderr
 
 
 @pytest.mark.anyio

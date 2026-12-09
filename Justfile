@@ -57,7 +57,7 @@ format:
 
 # Apply all automatic repairs (Python, TOML, whitespace, line endings, and Markdown).
 fix: format
-    uv run --frozen taplo format
+    uv run --frozen python scripts/check_toml.py --format
     -uv run --frozen prek run --all-files --config .pre-commit-fix.yaml
     uv run --frozen prek run --all-files --config .pre-commit-fix.yaml
 

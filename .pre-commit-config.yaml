@@ -30,9 +30,9 @@ repos:
         name: gitleaks (secrets)
         entry: >-
           sh -c 'status=0; for f in "$@"; do
+          env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML
           gitleaks dir --redact --no-banner --no-color --log-level warn --verbose --gitleaks-ignore-path . -- "$f" || status=1;
           done; exit "$status"' --
-        types: [text]
         pass_filenames: true
 
   - repo: builtin
