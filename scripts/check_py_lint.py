@@ -291,6 +291,8 @@ def _validate_root_ruff_invariants(data: dict[str, object]) -> list[str]:
         errors.append("py-lint: ruff.toml must not set respect-gitignore = false")
     if data.get("force-exclude") is True:
         errors.append("py-lint: ruff.toml must keep force-exclude at its false default")
+    if data.get("explicit-preview-rules") is True:
+        errors.append("py-lint: ruff.toml must not set explicit-preview-rules = true")
     lint = data.get("lint")
     if not isinstance(lint, dict):
         return [*errors, "py-lint: ruff.toml is missing the [lint] table"]
@@ -300,6 +302,8 @@ def _validate_root_ruff_invariants(data: dict[str, object]) -> list[str]:
         )
     if lint.get("preview") is not True:
         errors.append("py-lint: ruff.toml [lint].preview must be true")
+    if lint.get("explicit-preview-rules") is True:
+        errors.append("py-lint: ruff.toml must not set [lint].explicit-preview-rules = true")
     errors.extend(
         f"py-lint: ruff.toml must not set [lint].{key} ({lint.get(key)!r}); "
         "use top-level extend-exclude so --show-files matches lint coverage"
@@ -310,10 +314,26 @@ def _validate_root_ruff_invariants(data: dict[str, object]) -> list[str]:
 
 
 _SCRIPTS_FORBIDDEN_TOP_KEYS: frozenset[str] = frozenset(
-    {"exclude", "extend-exclude", "force-exclude", "preview", "respect-gitignore", "select"}
+    {
+        "exclude",
+        "explicit-preview-rules",
+        "extend-exclude",
+        "force-exclude",
+        "preview",
+        "respect-gitignore",
+        "select",
+    }
 )
 _SCRIPTS_FORBIDDEN_LINT_KEYS: frozenset[str] = frozenset(
-    {"exclude", "extend-exclude", "extend-select", "flake8-copyright", "preview", "select"}
+    {
+        "exclude",
+        "explicit-preview-rules",
+        "extend-exclude",
+        "extend-select",
+        "flake8-copyright",
+        "preview",
+        "select",
+    }
 )
 
 

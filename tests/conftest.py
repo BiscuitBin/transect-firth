@@ -27,7 +27,7 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
     "TrioBackend": "trio",
 }
 
-LogicalTestKey = tuple[str, str, str, tuple[tuple[str, int], ...]]
+LogicalTestKey = tuple[str, str, int, tuple[tuple[str, int], ...]]
 _CATEGORY_FIELD_INDEX = 2
 _FORBIDDEN_FILTERWARNING_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -68,7 +68,9 @@ class _BackendAuditState:
 
 _AUDIT_KEY: pytest.StashKey[_BackendAuditState] = pytest.StashKey()
 _LOGICAL_KEY: pytest.StashKey[LogicalTestKey] = pytest.StashKey()
+_LABEL_KEY: pytest.StashKey[str] = pytest.StashKey()
 _ACTUAL_BACKEND_KEY: pytest.StashKey[str] = pytest.StashKey()
+_RECWARNS_KEY: pytest.StashKey[list[pytest.WarningsRecorder]] = pytest.StashKey()
 
 
 def _state(session: pytest.Session) -> _BackendAuditState:
@@ -97,57 +99,56 @@ def _is_async_test_item(item: pytest.Item) -> bool:
     return inspect.iscoroutinefunction(target)
 
 
-def _strip_backend_from_callspec_id(
-    callspec_id: str,
-    backend: object,
-    param_names: Sequence[str] = (),
-) -> str:
-    if not isinstance(backend, str) or not backend:
-        return callspec_id
-    prefix = f"{backend}-"
-    suffix = f"-{backend}"
-    middle = f"-{backend}-"
-    if callspec_id == backend:
-        result = ""
-    elif param_names and param_names[0] == "anyio_backend" and callspec_id.startswith(prefix):
-        result = callspec_id.removeprefix(prefix)
-    elif param_names and param_names[-1] == "anyio_backend" and callspec_id.endswith(suffix):
-        result = callspec_id.removesuffix(suffix)
-    elif middle in callspec_id:
-        result = callspec_id.replace(middle, "-", 1)
-    elif callspec_id.startswith(prefix):
-        result = callspec_id.removeprefix(prefix)
-    elif callspec_id.endswith(suffix):
-        result = callspec_id.removesuffix(suffix)
-    else:
-        result = callspec_id
-    return result
-
-
-def _collection_logical_key(item: pytest.Function) -> LogicalTestKey | None:
-    """Build an immutable collection-time logical key without calling `repr()` on mutable values.
-
-    Returns:
-        Immutable key identifying a logical test case across backends, or `None`.
-    """
+def _non_backend_index_order(item: pytest.Function) -> tuple[tuple[str, int], ...]:
     callspec = getattr(item, "callspec", None)
     if callspec is None:
-        return None
-    backend = callspec.params.get("anyio_backend")
-    stripped_id = _strip_backend_from_callspec_id(
-        str(callspec.id),
-        backend,
-        tuple(callspec.params),
+        return ()
+    return tuple(
+        (name, idx)
+        for name, idx in callspec.indices.items()
+        if name not in PROTECTED_FIXTURE_NAMES
     )
-    param_identities = tuple(
+
+
+def _non_backend_param_identities(item: pytest.Function) -> tuple[tuple[str, int], ...]:
+    callspec = getattr(item, "callspec", None)
+    if callspec is None:
+        return ()
+    return tuple(
         sorted(
             (name, id(val))
             for name, val in callspec.params.items()
             if name not in PROTECTED_FIXTURE_NAMES
         )
     )
-    parent_id = item.parent.nodeid if item.parent is not None else ""
-    return (parent_id, item.originalname, stripped_id, param_identities)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Assign immutable logical case keys before `-k`/`-m` filtering or fixture reordering."""
+    grouped: dict[tuple[str, str, str], list[pytest.Function]] = {}
+    for item in items:
+        if not _is_async_test_item(item):
+            continue
+        assert isinstance(item, pytest.Function)
+        callspec = getattr(item, "callspec", None)
+        backend = callspec.params.get("anyio_backend") if callspec is not None else None
+        if not isinstance(backend, str) or backend not in EXPECTED_BACKENDS:
+            continue
+        parent_id = item.parent.nodeid if item.parent is not None else ""
+        grouped.setdefault((parent_id, item.originalname, backend), []).append(item)
+
+    for (parent_id, originalname, _backend), group in grouped.items():
+        ordered = sorted(group, key=_non_backend_index_order)
+        for rank, item in enumerate(ordered):
+            param_ids = _non_backend_param_identities(item)
+            item.stash[_LOGICAL_KEY] = (parent_id, originalname, rank, param_ids)
+            label = (
+                f"{parent_id}::{originalname}[case {rank}]"
+                if len(ordered) > 1
+                else f"{parent_id}::{originalname}"
+            )
+            item.stash[_LABEL_KEY] = label
 
 
 def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -> None:
@@ -228,16 +229,15 @@ def _inspect_item(
         return
 
     assert isinstance(item, pytest.Function)
-    key = _collection_logical_key(item)
-    callspec = getattr(item, "callspec", None)
-    backend = callspec.params.get("anyio_backend") if callspec is not None else None
-    if key is None or not isinstance(backend, str) or backend not in EXPECTED_BACKENDS:
+    key = item.stash.get(_LOGICAL_KEY, None)
+    if key is None:
+        callspec = getattr(item, "callspec", None)
+        backend = callspec.params.get("anyio_backend") if callspec is not None else None
         state.errors.append(
             f"{item.nodeid}: async test did not bind shared anyio_backend ({backend!r})"
         )
         return
-    item.stash[_LOGICAL_KEY] = key
-    label = f"{key[0]}::{key[1]}[{key[2]}]" if key[2] else f"{key[0]}::{key[1]}"
+    label = item.stash.get(_LABEL_KEY, item.nodeid)
     state.expected.setdefault(key, label)
 
 
@@ -296,13 +296,16 @@ def pytest_deselected(items: Sequence[pytest.Item]) -> None:
         _inspect_item(item, state, record_expected=False)
 
 
+@pytest.hookimpl(wrapper=True)
 def pytest_fixture_setup(
     fixturedef: pytest.FixtureDef[object],
     request: pytest.FixtureRequest,
-) -> None:
-    """Ensure `anyio_backend` comes from root `tests/conftest.py` and companions from anyio."""
-    if fixturedef.argname not in PROTECTED_FIXTURE_NAMES:
-        return
+) -> Generator[None, object, object]:
+    """Verify protected backend fixtures and track active `recwarn` recorders.
+
+    Returns:
+        The fixture value produced by pytest's downstream fixture setup hooks.
+    """
     if fixturedef.argname == "anyio_backend":
         if fixturedef.func is not _shared_anyio_backend:
             state = _state(request.session)
@@ -310,13 +313,37 @@ def pytest_fixture_setup(
                 f"{request.node.nodeid}: fixture anyio_backend was overridden or locally "
                 f"parametrized ({fixturedef.func.__module__}.{fixturedef.func.__qualname__})"
             )
-        return
-    if fixturedef.func.__module__ != ANYIO_PLUGIN_MODULE:
+    elif (
+        fixturedef.argname in PROTECTED_FIXTURE_NAMES
+        and fixturedef.func.__module__ != ANYIO_PLUGIN_MODULE
+    ):
         state = _state(request.session)
         state.errors.append(
             f"{request.node.nodeid}: fixture {fixturedef.argname} was overridden by "
             f"{fixturedef.func.__module__}"
         )
+
+    result = yield
+    if fixturedef.argname == "recwarn" and isinstance(result, pytest.WarningsRecorder):
+        request.node.stash.setdefault(_RECWARNS_KEY, []).append(result)
+    return result
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item) -> None:
+    """Reject un-awaited-coroutine `RuntimeWarning` entries left in `recwarn` at teardown."""
+    recorders = item.stash.get(_RECWARNS_KEY, None)
+    if not recorders:
+        return
+    gc.collect()
+    state = _state(item.session)
+    for recorder in recorders:
+        for warning in list(recorder):
+            text = str(warning.message)
+            if issubclass(warning.category, RuntimeWarning) and "was never awaited" in text:
+                state.errors.append(
+                    f"{item.nodeid}: un-awaited coroutine warning left in recwarn: {text}"
+                )
 
 
 @pytest.hookimpl(wrapper=True)

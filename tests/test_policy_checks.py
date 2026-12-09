@@ -186,29 +186,74 @@ def test_only_root_and_scripts_ruff_configs_exist(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "override_snippet",
+    ("prepend", "override_snippet"),
     [
-        '\n[lint]\nselect = ["TID251"]\n',
-        "\n[lint]\npreview = false\n",
-        '\n[lint]\nexclude = ["scripts/**"]\n',
-        '\n[lint]\nextend-exclude = ["scripts/**"]\n',
-        '\n[lint.flake8-copyright]\nnotice-rgx = ".*"\n',
+        (False, '\n[lint]\nselect = ["TID251"]\n'),
+        (False, "\n[lint]\npreview = false\n"),
+        (False, "\n[lint]\nexplicit-preview-rules = true\n"),
+        (True, "explicit-preview-rules = true\n"),
+        (False, '\n[lint]\nexclude = ["scripts/**"]\n'),
+        (False, '\n[lint]\nextend-exclude = ["scripts/**"]\n'),
+        (False, '\n[lint.flake8-copyright]\nnotice-rgx = ".*"\n'),
     ],
 )
 def test_scripts_ruff_toml_cannot_weaken_selection_preview_or_copyright(
     tmp_path: Path,
     override_snippet: str,
+    *,
+    prepend: bool,
 ) -> None:
     """`scripts/ruff.toml` cannot override selection, preview, exclude, or copyright settings."""
     mod = _load_script("check_py_lint.py")
     _make_mini_repo(tmp_path)
     scripts_cfg = tmp_path / "scripts" / "ruff.toml"
-    scripts_cfg.write_text(
-        scripts_cfg.read_text(encoding="utf-8") + override_snippet,
-        encoding="utf-8",
-    )
+    original = scripts_cfg.read_text(encoding="utf-8")
+    updated = override_snippet + original if prepend else original + override_snippet
+    scripts_cfg.write_text(updated, encoding="utf-8")
     errors = mod.check_ruff_configs(tmp_path)
     assert errors, f"expected config violation for override:\n{override_snippet}"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("target_header", "setting_line"),
+    [
+        ("[lint]\n", "explicit-preview-rules = true\n"),
+        ("", "explicit-preview-rules = true\n"),
+    ],
+)
+async def test_root_ruff_toml_rejects_explicit_preview_rules(
+    tmp_path: Path,
+    target_header: str,
+    setting_line: str,
+) -> None:
+    """`explicit-preview-rules = true` drops preview rules and is rejected in `ruff.toml`."""
+    mod = _load_script("check_py_lint.py")
+    _make_mini_repo(tmp_path)
+
+    root_cfg = tmp_path / "ruff.toml"
+    original = root_cfg.read_text(encoding="utf-8")
+    updated = (
+        original.replace(target_header, f"{target_header}{setting_line}", 1)
+        if target_header
+        else f"{setting_line}{original}"
+    )
+    root_cfg.write_text(updated, encoding="utf-8")
+
+    errors = mod.check_ruff_configs(tmp_path)
+    assert any("explicit-preview-rules" in err for err in errors), errors
+
+    if target_header:
+        proc = await anyio.run_process(
+            [_tool_bin("ruff"), "check", "--show-settings", "src/transect_firth/__init__.py"],
+            cwd=tmp_path,
+            check=False,
+        )
+        assert proc.returncode == 0
+        settings = proc.stdout.decode("utf-8", errors="replace")
+        assert "linter.explicit_preview_rules = true" in settings
+        assert "(ASYNC119)" not in settings
+        assert "(PT029)" not in settings
 
 
 @pytest.mark.parametrize(
@@ -261,31 +306,68 @@ def test_justfile_lock_check_passes_offline_to_every_uv_command() -> None:
     assert all("--offline" in line.split() for line in uv_lines), uv_lines
 
 
-@pytest.mark.anyio
-async def test_pt_and_async_rule_families_stay_enabled_through_all() -> None:
-    """Ruff's `PT`, `ASYNC`, and protected-rule categories stay enabled through `ALL`."""
+async def _collect_pt_async_rules(
+    ruff_bin: str,
+    mod: ModuleType,
+) -> tuple[set[str], set[str], set[str]]:
     proc = await anyio.run_process(
-        [_tool_bin("ruff"), "rule", "--all", "--output-format", "json"],
+        [ruff_bin, "rule", "--all", "--output-format", "json"],
         check=False,
     )
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
     all_rules = json.loads(proc.stdout.decode("utf-8"))
 
-    mod = _load_script("check_py_lint.py")
     protected_tokens: set[str] = {"pt", "async", "all"}
+    active_codes: set[str] = set()
+    preview_codes: set[str] = set()
     for rule in all_rules:
-        code = str(rule.get("code", ""))
-        name = str(rule.get("name", ""))
-        category = str(rule.get("category", "")).lower()
+        code = str(rule.get("code") or "")
+        name = str(rule.get("name") or "")
+        category = str(rule.get("category") or "").lower()
+        status = rule.get("status")
+        is_active = isinstance(status, dict) and bool(status.keys() & {"Stable", "Preview"})
         if code in {"TID251", "CPY001"} and category:
             assert mod.is_protected_selector(category), (
                 f"protected category {category!r} for {code} missing from PROTECTED_SELECTORS"
             )
         if code.startswith(("PT", "ASYNC")):
-            protected_tokens.add(code.lower())
-            protected_tokens.add(name.lower())
+            protected_tokens.update({code.lower(), name.lower()})
             if category:
                 protected_tokens.add(category)
+            if is_active:
+                active_codes.add(code)
+            if rule.get("preview"):
+                preview_codes.add(code)
+    return protected_tokens, active_codes, preview_codes
+
+
+async def _assert_effective_pt_async_rules(
+    ruff_bin: str,
+    target_rel: str,
+    expected_codes: set[str],
+) -> None:
+    proc = await anyio.run_process(
+        [ruff_bin, "check", "--show-settings", target_rel],
+        cwd=REPO_ROOT,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    settings = proc.stdout.decode("utf-8", errors="replace")
+    assert "linter.preview = enabled" in settings, target_rel
+    assert "linter.explicit_preview_rules = false" in settings, target_rel
+    enabled_block = settings.split("linter.rules.enabled = [", 1)[1].split("]", 1)[0]
+    enabled_codes = set(re.findall(r"\(([A-Z]+[0-9]+)\)", enabled_block))
+    missing = sorted(expected_codes - enabled_codes)
+    assert missing == [], f"{target_rel} missing effective PT/ASYNC rules: {missing}"
+
+
+@pytest.mark.anyio
+async def test_pt_and_async_rule_families_stay_enabled_through_all() -> None:
+    """Ruff's `PT` and `ASYNC` rules (stable and preview) stay effectively enabled via `ALL`."""
+    ruff_bin = _tool_bin("ruff")
+    mod = _load_script("check_py_lint.py")
+    protected_tokens, active_codes, preview_codes = await _collect_pt_async_rules(ruff_bin, mod)
+    assert {"ASYNC119", "PT029"}.issubset(preview_codes)
 
     root_data = tomllib.loads((REPO_ROOT / "ruff.toml").read_text(encoding="utf-8"))
     assert root_data["lint"]["select"] == ["ALL"]
@@ -300,6 +382,9 @@ async def test_pt_and_async_rule_families_stay_enabled_through_all() -> None:
             assert not norm.startswith(("pt", "async")), (
                 f"{cfg_rel} ignores PT/ASYNC prefix {selector!r} in {location}"
             )
+
+    for target_rel in ("src/transect_firth/__init__.py", "scripts/check.py"):
+        await _assert_effective_pt_async_rules(ruff_bin, target_rel, active_codes)
 
 
 # ----------------------------------------------------------------- lockfile ---

@@ -367,9 +367,11 @@ def _write_proxy_conftest(directory: Path) -> None:
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
         "anyio_backend = mod.anyio_backend\n"
+        "pytest_collection_modifyitems = mod.pytest_collection_modifyitems\n"
         "pytest_collection_finish = mod.pytest_collection_finish\n"
         "pytest_deselected = mod.pytest_deselected\n"
         "pytest_fixture_setup = mod.pytest_fixture_setup\n"
+        "pytest_runtest_teardown = mod.pytest_runtest_teardown\n"
         "pytest_pyfunc_call = mod.pytest_pyfunc_call\n"
         "pytest_runtest_makereport = mod.pytest_runtest_makereport\n"
         "pytest_sessionfinish = mod.pytest_sessionfinish\n",
@@ -823,3 +825,94 @@ async def test_module_retained_unawaited_coroutine_fails_suite(tmp_path: Path) -
     output = stdout + stderr
     assert "_retained_coro" in output
     assert "un-awaited coroutine" in output
+
+
+@pytest.mark.anyio
+async def test_suite_pairs_backend_cases_when_fixture_id_contains_backend_name(
+    tmp_path: Path,
+) -> None:
+    """Backend names inside unrelated fixture IDs (e.g. `suite-asyncio-case`) pair cleanly."""
+    _write_proxy_conftest(tmp_path)
+    (tmp_path / "test_backend_named_fixture.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(scope='session', params=['suite-asyncio-case', 'suite-trio-case'])\n"
+        "def suite_tag(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "@pytest.fixture(scope='module', params=['mod-trio-0', 'mod-asyncio-1'])\n"
+        "def mod_tag(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "@pytest.mark.anyio\n"
+        "@pytest.mark.parametrize('bucket', [[1], [1]], ids=['asyncio', 'asyncio'])\n"
+        "async def test_case(\n"
+        "    suite_tag: str,\n"
+        "    mod_tag: str,\n"
+        "    bucket: list[int],\n"
+        "    anyio_backend_name: str,\n"
+        ") -> None:\n"
+        "    assert suite_tag in {'suite-asyncio-case', 'suite-trio-case'}\n"
+        "    assert mod_tag in {'mod-trio-0', 'mod-asyncio-1'}\n"
+        "    bucket.append(len(bucket))\n"
+        "    assert anyio_backend_name in {'asyncio', 'trio'}\n",
+        encoding="utf-8",
+    )
+
+    rc_all, stdout_all, stderr_all = await _run_pytest_on(tmp_path)
+    assert rc_all == 0, f"{stdout_all}\n{stderr_all}"
+
+    # Filtering by the unrelated fixture ID keeps both backends for that case and passes.
+    rc_sub, stdout_sub, stderr_sub = await _run_pytest_on(tmp_path, "-k", "suite-asyncio-case")
+    assert rc_sub == 0, f"{stdout_sub}\n{stderr_sub}"
+
+    # Deselecting trio for only one fixture case still fails the audit.
+    rc_miss, stdout_miss, stderr_miss = await _run_pytest_on(
+        tmp_path,
+        "-k",
+        "not (trio and suite-asyncio-case)",
+    )
+    assert rc_miss != 0
+    assert "trio" in stdout_miss + stderr_miss
+
+
+@pytest.mark.anyio
+async def test_recwarn_cannot_hide_unawaited_coroutine(tmp_path: Path) -> None:
+    """Un-awaited coroutine warnings left in `recwarn` fail teardown; unrelated warnings pass."""
+    _write_proxy_conftest(tmp_path)
+
+    # Control 1: valid recwarn usage for an unrelated UserWarning still passes.
+    (tmp_path / "test_recwarn_ok.py").write_text(
+        "import warnings\n"
+        "import pytest\n\n"
+        "def test_expected_user_warning(recwarn: pytest.WarningsRecorder) -> None:\n"
+        "    warnings.warn('expected notice', UserWarning, stacklevel=1)\n"
+        "    assert len(recwarn) == 1\n",
+        encoding="utf-8",
+    )
+    rc_ok, stdout_ok, stderr_ok = await _run_pytest_on(tmp_path)
+    assert rc_ok == 0, f"{stdout_ok}\n{stderr_ok}"
+
+    # Control 2: direct and indirect recwarn dropping a coroutine fails the suite.
+    (tmp_path / "test_recwarn_bad.py").write_text(
+        "import pytest\n\n"
+        "async def _dropped() -> int:\n"
+        "    return 1\n\n"
+        "def test_direct_recwarn(recwarn: pytest.WarningsRecorder) -> None:\n"
+        "    _dropped()\n"
+        "    assert len(recwarn) >= 0\n\n"
+        "@pytest.fixture\n"
+        "def wrapped_recwarn(recwarn: pytest.WarningsRecorder) -> pytest.WarningsRecorder:\n"
+        "    return recwarn\n\n"
+        "@pytest.mark.anyio\n"
+        "async def test_async_indirect_recwarn(\n"
+        "    wrapped_recwarn: pytest.WarningsRecorder,\n"
+        ") -> None:\n"
+        "    _dropped()\n"
+        "    assert len(wrapped_recwarn) >= 0\n",
+        encoding="utf-8",
+    )
+    rc_bad, stdout_bad, stderr_bad = await _run_pytest_on(tmp_path / "test_recwarn_bad.py")
+    assert rc_bad != 0
+    output = stdout_bad + stderr_bad
+    assert "recwarn" in output
+    assert "was never awaited" in output
+    assert "test_direct_recwarn" in output
+    assert "test_async_indirect_recwarn" in output
