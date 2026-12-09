@@ -263,7 +263,6 @@ async def _init_full_repo_for_gate(repo: Path) -> Path:
         ".python-version",
         "Justfile",
         "LICENSE",
-        "README.md",
         "_typos.toml",
         "lychee.toml",
         "mypy.ini",
@@ -274,6 +273,7 @@ async def _init_full_repo_for_gate(repo: Path) -> Path:
         "uv.lock",
     ):
         (repo / rel).write_bytes((REPO_ROOT / rel).read_bytes())
+    (repo / "README.md").write_text("# transect-firth\n", encoding="utf-8")
     for folder in ("src", "scripts"):
         shutil.copytree(REPO_ROOT / folder, repo / folder)
     tests_dir = repo / "tests"
