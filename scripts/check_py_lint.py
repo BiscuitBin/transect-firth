@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tokenize
 import tomllib
 from pathlib import Path
@@ -280,7 +281,7 @@ def _walk_repo_files(repo_root: Path) -> list[Path]:
 
 
 def _validate_root_ruff_invariants(data: dict[str, object]) -> list[str]:
-    """Ensure root `ruff.toml` keeps `ALL`, preview, gitignore respect, and default force-exclude.
+    """Ensure root `ruff.toml` keeps `ALL`, preview, gitignore respect, and no lint-level excludes.
 
     Returns:
         List of invariant violations for `ruff.toml`.
@@ -299,6 +300,12 @@ def _validate_root_ruff_invariants(data: dict[str, object]) -> list[str]:
         )
     if lint.get("preview") is not True:
         errors.append("py-lint: ruff.toml [lint].preview must be true")
+    errors.extend(
+        f"py-lint: ruff.toml must not set [lint].{key} ({lint.get(key)!r}); "
+        "use top-level extend-exclude so --show-files matches lint coverage"
+        for key in ("exclude", "extend-exclude")
+        if key in lint
+    )
     return errors
 
 
@@ -306,7 +313,7 @@ _SCRIPTS_FORBIDDEN_TOP_KEYS: frozenset[str] = frozenset(
     {"exclude", "extend-exclude", "force-exclude", "preview", "respect-gitignore", "select"}
 )
 _SCRIPTS_FORBIDDEN_LINT_KEYS: frozenset[str] = frozenset(
-    {"extend-select", "flake8-copyright", "preview", "select"}
+    {"exclude", "extend-exclude", "extend-select", "flake8-copyright", "preview", "select"}
 )
 
 
@@ -337,20 +344,14 @@ def _validate_scripts_ruff_invariants(data: dict[str, object]) -> list[str]:
     return errors
 
 
-def check_ruff_configs(repo_root: Path) -> list[str]:
-    """Verify only `ruff.toml` and `scripts/ruff.toml` exist and neither silences protected rules.
-
-    Returns:
-        List of configuration error messages; empty if clean.
-    """
-    errors: list[str] = []
-    resolved_root = repo_root.resolve()
-    expected_rels = {"ruff.toml", "scripts/ruff.toml"}
-
+def _scan_repo_config_files(resolved_root: Path) -> tuple[dict[str, Path], list[str]]:
     found_rels: dict[str, Path] = {}
+    errors: list[str] = []
     for path in _walk_repo_files(resolved_root):
         rel = path.relative_to(resolved_root).as_posix()
-        if path.name in {"ruff.toml", ".ruff.toml"}:
+        if path.suffix.lower() == ".ipynb":
+            errors.append(f"py-lint: forbidden Jupyter notebook file {rel}")
+        elif path.name in {"ruff.toml", ".ruff.toml"}:
             found_rels[rel] = path
         elif path.name == "pyproject.toml":
             try:
@@ -361,6 +362,18 @@ def check_ruff_configs(repo_root: Path) -> list[str]:
             tool = pyproject_data.get("tool")
             if isinstance(tool, dict) and "ruff" in tool:
                 errors.append(f"py-lint: forbidden [tool.ruff] table in {rel}")
+    return found_rels, errors
+
+
+def check_ruff_configs(repo_root: Path) -> list[str]:
+    """Verify Ruff configs, forbid `.ipynb` files, and reject protected-rule suppressions.
+
+    Returns:
+        List of configuration error messages; empty if clean.
+    """
+    resolved_root = repo_root.resolve()
+    expected_rels = {"ruff.toml", "scripts/ruff.toml"}
+    found_rels, errors = _scan_repo_config_files(resolved_root)
 
     errors.extend(
         f"py-lint: unexpected ruff configuration file {extra}"
@@ -697,6 +710,112 @@ def _check_scripts_exemption_controls(
     return errors
 
 
+def check_directory_lint_catches_each_root(ruff_bin: str, repo_root: Path) -> list[str]:
+    """Prove directory-based `ruff check .` catches violations under src, tests, and scripts.
+
+    Copies the repository's `ruff.toml` and `scripts/ruff.toml` into a temporary directory
+    outside the worktree and runs directory-based `ruff check --no-cache --output-format json .`
+    (with no explicit file arguments or `--config` override) so `[lint].exclude` or over-broad
+    exclusions cannot hide any first-party source root.
+
+    Returns:
+        List of root-lint control errors; empty if every root fired as expected.
+    """
+    root_cfg = repo_root / "ruff.toml"
+    scripts_cfg = repo_root / "scripts" / "ruff.toml"
+    if not root_cfg.is_file() or not scripts_cfg.is_file():
+        return [
+            "py-lint: cannot run directory root control without ruff.toml and scripts/ruff.toml"
+        ]
+
+    probe_src = (
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Directory-based lint positive control."""\n\n'
+        "import asyncio\n"
+        "import subprocess\n\n"
+        "USED: tuple[object, ...] = (asyncio, subprocess)\n"
+    )
+    clean_init = (
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Minimal package init."""\n'
+    )
+
+    with tempfile.TemporaryDirectory(prefix="transect-firth-root-lint-") as raw_tmp:
+        tmp = Path(raw_tmp).resolve()
+        (tmp / "src" / "transect_firth").mkdir(parents=True)
+        (tmp / "tests").mkdir(parents=True)
+        (tmp / "scripts").mkdir(parents=True)
+
+        shutil.copy2(root_cfg, tmp / "ruff.toml")
+        shutil.copy2(scripts_cfg, tmp / "scripts" / "ruff.toml")
+        (tmp / "src" / "transect_firth" / "__init__.py").write_text(clean_init, encoding="utf-8")
+
+        src_probe = (tmp / "src" / "transect_firth" / "root_probe.py").resolve()
+        tests_probe = (tmp / "tests" / "test_root_probe.py").resolve()
+        scripts_probe = (tmp / "scripts" / "root_probe.py").resolve()
+        for probe in (src_probe, tests_probe, scripts_probe):
+            probe.write_text(probe_src, encoding="utf-8")
+
+        proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved ruff executable, fixed args, temp dir outside worktree
+            [ruff_bin, "check", "--no-cache", "--output-format", "json", "."],
+            cwd=tmp,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 1:
+            detail = (proc.stdout + proc.stderr).strip()
+            msg = (
+                f"py-lint: directory-based `ruff check .` expected exit 1, "
+                f"got {proc.returncode}: {detail}"
+            )
+            return [msg]
+        try:
+            loaded = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            return [f"py-lint: directory-based `ruff check .` emitted invalid JSON: {exc}"]
+
+        diags = (
+            [item for item in loaded if isinstance(item, dict)] if isinstance(loaded, list) else []
+        )
+        by_file = _group_diagnostics_by_file(diags)
+
+        return _verify_root_probe_diagnostics(
+            by_file,
+            [
+                ("src/transect_firth/root_probe.py", src_probe, ("asyncio", "subprocess"), ()),
+                ("tests/test_root_probe.py", tests_probe, ("asyncio", "subprocess"), ()),
+                ("scripts/root_probe.py", scripts_probe, ("asyncio",), ("subprocess",)),
+            ],
+        )
+
+
+def _verify_root_probe_diagnostics(
+    by_file: dict[Path, list[dict[str, object]]],
+    expectations: list[tuple[str, Path, tuple[str, ...], tuple[str, ...]]],
+) -> list[str]:
+    errors: list[str] = []
+    for label, path, must_ban, must_allow in expectations:
+        tid_msgs = [
+            str(d.get("message", ""))
+            for d in by_file.get(path, [])
+            if str(d.get("code", "")) == "TID251"
+        ]
+        errors.extend(
+            f"py-lint: directory-based `ruff check .` did not report TID251 for `{api}` in {label}"
+            for api in must_ban
+            if not any(f"`{api}` is banned" in msg for msg in tid_msgs)
+        )
+        errors.extend(
+            f"py-lint: directory-based `ruff check .` unexpectedly banned `{api}` in {label}"
+            for api in must_allow
+            if any(f"`{api}` is banned" in msg for msg in tid_msgs)
+        )
+    return errors
+
+
 def check_positive_controls(ruff_bin: str, repo_root: Path) -> list[str]:
     """Verify ruff fails with exit 1 and reports every expected control violation.
 
@@ -709,6 +828,7 @@ def check_positive_controls(ruff_bin: str, repo_root: Path) -> list[str]:
         *_check_copyright_fixtures(ruff_bin, repo_root, fixtures_dir),
         *_check_banned_api_fixtures(ruff_bin, repo_root, fixtures_dir),
         *_check_scripts_exemption_controls(ruff_bin, repo_root, fixtures_dir),
+        *check_directory_lint_catches_each_root(ruff_bin, repo_root),
     ]
 
 
@@ -727,6 +847,27 @@ def _ruff_checked_python_files(discovered: set[Path], repo_root: Path) -> list[P
             if path.is_file() and path.suffix in PYTHON_SUFFIXES
         )
     return sorted(candidates)
+
+
+def _check_discovered_notebooks(discovered: set[Path], repo_root: Path) -> list[str]:
+    resolved_root = repo_root.resolve()
+    allowed_suffixes = PYTHON_SUFFIXES | {".toml"}
+    errors: list[str] = []
+    for path in sorted(discovered):
+        suffix = path.suffix.lower()
+        if suffix in allowed_suffixes:
+            continue
+        try:
+            display = path.resolve().relative_to(resolved_root).as_posix()
+        except ValueError:
+            display = str(path)
+        if suffix == ".ipynb":
+            errors.append(f"py-lint: ruff discovered forbidden notebook file {display}")
+        else:
+            errors.append(
+                f"py-lint: ruff discovered unsupported file outside suppression scanner: {display}"
+            )
+    return errors
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -762,6 +903,7 @@ def main(argv: list[str] | None = None) -> int:
     errors = [
         *check_ruff_configs(repo_root),
         *discovery_errors,
+        *_check_discovered_notebooks(discovered, repo_root),
         *check_forbidden_suppressions(files_to_scan, repo_root),
         *root_errors,
         *check_positive_controls(ruff_bin, repo_root),

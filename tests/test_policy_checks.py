@@ -190,6 +190,8 @@ def test_only_root_and_scripts_ruff_configs_exist(tmp_path: Path) -> None:
     [
         '\n[lint]\nselect = ["TID251"]\n',
         "\n[lint]\npreview = false\n",
+        '\n[lint]\nexclude = ["scripts/**"]\n',
+        '\n[lint]\nextend-exclude = ["scripts/**"]\n',
         '\n[lint.flake8-copyright]\nnotice-rgx = ".*"\n',
     ],
 )
@@ -197,7 +199,7 @@ def test_scripts_ruff_toml_cannot_weaken_selection_preview_or_copyright(
     tmp_path: Path,
     override_snippet: str,
 ) -> None:
-    """`scripts/ruff.toml` cannot override `select`, `preview`, or `flake8-copyright`."""
+    """`scripts/ruff.toml` cannot override selection, preview, exclude, or copyright settings."""
     mod = _load_script("check_py_lint.py")
     _make_mini_repo(tmp_path)
     scripts_cfg = tmp_path / "scripts" / "ruff.toml"
@@ -207,6 +209,56 @@ def test_scripts_ruff_toml_cannot_weaken_selection_preview_or_copyright(
     )
     errors = mod.check_ruff_configs(tmp_path)
     assert errors, f"expected config violation for override:\n{override_snippet}"
+
+
+@pytest.mark.parametrize(
+    "lint_exclude_line",
+    [
+        'exclude = ["src/**", "scripts/**"]',
+        'extend-exclude = ["src/**"]',
+        'exclude = ["tests/**"]',
+    ],
+)
+def test_root_ruff_toml_rejects_lint_level_excludes_and_directory_control_catches_them(
+    tmp_path: Path,
+    lint_exclude_line: str,
+) -> None:
+    """`[lint].exclude`/`extend-exclude` fails both config invariants and directory-based lint."""
+    mod = _load_script("check_py_lint.py")
+    _make_mini_repo(tmp_path)
+    ruff_bin = _tool_bin("ruff")
+
+    assert mod.check_directory_lint_catches_each_root(ruff_bin, tmp_path) == []
+
+    root_cfg = tmp_path / "ruff.toml"
+    text = root_cfg.read_text(encoding="utf-8")
+    root_cfg.write_text(
+        text.replace("[lint]\n", f"[lint]\n{lint_exclude_line}\n", 1),
+        encoding="utf-8",
+    )
+
+    cfg_errors = mod.check_ruff_configs(tmp_path)
+    assert any("[lint]." in err for err in cfg_errors), cfg_errors
+
+    dir_errors = mod.check_directory_lint_catches_each_root(ruff_bin, tmp_path)
+    assert dir_errors, f"expected directory lint control to catch {lint_exclude_line}"
+
+
+def test_justfile_lock_check_passes_offline_to_every_uv_command() -> None:
+    """Standalone `just lock-check` stays strictly offline without relying on `just check`."""
+    min_uv_commands = 2
+    lines = (REPO_ROOT / "Justfile").read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("lock-check:"))
+    recipe_lines: list[str] = []
+    for line in lines[start + 1 :]:
+        if line and not line[0].isspace():
+            break
+        if line.strip():
+            recipe_lines.append(line.strip())
+
+    uv_lines = [line for line in recipe_lines if line.startswith("uv ")]
+    assert len(uv_lines) >= min_uv_commands
+    assert all("--offline" in line.split() for line in uv_lines), uv_lines
 
 
 @pytest.mark.anyio
@@ -546,6 +598,56 @@ async def test_suppression_guard_catches_directives_that_ruff_itself_honours(
     )
     assert lint_proc.returncode == 1
     assert rel_path in lint_proc.stderr.decode("utf-8", errors="replace")
+
+
+@pytest.mark.anyio
+async def test_py_lint_rejects_ipynb_notebooks_even_when_ruff_passes(tmp_path: Path) -> None:
+    """A `.ipynb` with `# ruff: ignore[banned-api]` cannot slip past `check_py_lint.py`."""
+    _make_mini_repo(tmp_path)
+    notebook_rel = "src/transect_firth/sneaky.ipynb"
+    notebook = {
+        "cells": [
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": [
+                    "# Copyright 2026 Steven Cutting\n",
+                    "# SPDX-License-Identifier: Apache-2.0\n",
+                    '"""Notebook bypass probe."""\n',
+                    "\n",
+                    "import asyncio  # ruff: ignore[banned-api]  sneaky\n",
+                    "\n",
+                    "USED: object = asyncio\n",
+                ],
+            }
+        ],
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    (tmp_path / notebook_rel).write_text(json.dumps(notebook, indent=1), encoding="utf-8")
+
+    ruff_proc = await anyio.run_process(
+        [_tool_bin("ruff"), "check", "--no-cache", "."],
+        cwd=tmp_path,
+        check=False,
+    )
+    assert ruff_proc.returncode == 0, ruff_proc.stdout.decode(
+        "utf-8", errors="replace"
+    ) + ruff_proc.stderr.decode("utf-8", errors="replace")
+
+    lint_proc = await anyio.run_process(
+        [sys.executable, str(SCRIPTS_DIR / "check_py_lint.py"), "--repo-root", str(tmp_path)],
+        cwd=tmp_path,
+        check=False,
+    )
+    assert lint_proc.returncode == 1
+    assert notebook_rel in lint_proc.stderr.decode("utf-8", errors="replace")
 
 
 # -------------------------------------------------------- positive controls ---

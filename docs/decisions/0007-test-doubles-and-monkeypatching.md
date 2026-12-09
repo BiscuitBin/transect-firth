@@ -19,8 +19,8 @@ Mock libraries and unrestricted monkeypatching couple tests to internal call pat
   - **HTTP boundaries:** use `httpx2`'s own transports (the HTTP test harness arrives with the post-spike skeleton). Neither `respx` nor `respx2` is used: `httpx2`'s transports fake HTTP without patching (`respx` is statically banned in Ruff and `uv.lock`; `respx2` is disallowed by policy and code review).
   - **Other collaborators:** write a small hand-written fake implementing the boundary interface.
 - **Monkeypatching only where nothing else works:**
-  - Every use of the `monkeypatch` fixture (`monkeypatch.setattr`, `.setitem`, `.setenv`, `.delenv`, `.chdir`, `.syspath_prepend`, and the rest), any runtime use of `pytest.MonkeyPatch` (including `MonkeyPatch.context()`), and every call to the builtins `setattr` or `delattr` anywhere under `tests/` (including `conftest.py` files) must carry a `# monkeypatch: <reason>` comment with a non-empty reason on the same line (or on the opening or closing line of a Ruff-formatted multiline call).
-  - A first-party AST test enforces this rule across `tests/`; `src/` is not scanned.
+  - Every use of the `monkeypatch` fixture (`monkeypatch.setattr`, `.setitem`, `.setenv`, `.delenv`, `.chdir`, `.syspath_prepend`, and the rest), any runtime reference or escape of `monkeypatch`, `monkeypatch.<attr>`, or `pytest.MonkeyPatch` (including a fixture returning or yielding `monkeypatch` or `monkeypatch.setenv`, or `MonkeyPatch.context()`), and every call or first-class reference to the builtins `setattr` or `delattr` anywhere under `tests/` (including `conftest.py` files) must carry a `# monkeypatch: <reason>` comment with a non-empty reason on the same line (or on the opening or closing line of a Ruff-formatted multiline call).
+  - A first-party AST test enforces this rule across `tests/`; `src/` is not scanned. Once a helper or fixture carries an explicit `# monkeypatch: <reason>` marker to expose a patching callable, auditing downstream callers across modules remains a code-review responsibility.
 
 ## Consequences
 

@@ -64,6 +64,7 @@ class _AnyioBindings:
         self.builtins_aliases: set[str] = set()
         self.getattr_aliases: set[str] = {"getattr"}
         self.star_import_lines: list[int] = []
+        self.run_import_lines: list[int] = []
 
 
 def _record_import(node: ast.Import, bindings: _AnyioBindings) -> None:
@@ -92,6 +93,7 @@ def _record_import_from(node: ast.ImportFrom, bindings: _AnyioBindings) -> None:
             bindings.star_import_lines.append(node.lineno)
         elif alias.name == "run":
             bindings.run_aliases.add(alias.asname or "run")
+            bindings.run_import_lines.append(node.lineno)
         elif alias.name == "get_async_backend":
             bindings.backend_getter_aliases.add(alias.asname or "get_async_backend")
         elif (node.module == "anyio" and alias.name == "_core") or (
@@ -256,6 +258,47 @@ def _propagate_run_aliases(tree: ast.AST, bindings: _AnyioBindings) -> None:
                 changed = True
 
 
+class _AnyioRunVisitor(ast.NodeVisitor):
+    """AST visitor catching direct calls and first-class references to `anyio.run`."""
+
+    def __init__(self, path: Path, bindings: _AnyioBindings) -> None:
+        self.path = path
+        self.bindings = bindings
+        self.violations: list[str] = []
+
+    def visit_Call(self, node: ast.Call) -> None:
+        """Flag direct calls and `getattr(anyio, 'run')` lookups while visiting arguments."""
+        if _is_anyio_run_expr(node.func, self.bindings):
+            self.violations.append(f"{self.path}:{node.lineno}: disallowed anyio.run call")
+        elif _is_anyio_run_expr(node, self.bindings):
+            self.violations.append(f"{self.path}:{node.lineno}: disallowed anyio.run reference")
+        else:
+            self.visit(node.func)
+        for arg in node.args:
+            self.visit(arg)
+        for kw in node.keywords:
+            self.visit(kw.value)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        """Flag walrus expressions binding `anyio.run` without double-reporting the value."""
+        if _is_anyio_run_expr(node.value, self.bindings):
+            self.violations.append(f"{self.path}:{node.lineno}: disallowed anyio.run reference")
+            return
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        """Flag non-call references such as `partial(anyio.run, work)` or `[anyio.run]`."""
+        if _is_anyio_run_expr(node, self.bindings):
+            self.violations.append(f"{self.path}:{node.lineno}: disallowed anyio.run reference")
+            return
+        self.generic_visit(node)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        """Flag load-context references to imported or aliased `anyio.run`."""
+        if isinstance(node.ctx, ast.Load) and _is_anyio_run_expr(node, self.bindings):
+            self.violations.append(f"{self.path}:{node.lineno}: disallowed anyio.run reference")
+
+
 def _scan_file_for_anyio_run(path: Path) -> list[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     bindings = _collect_anyio_bindings(tree)
@@ -266,10 +309,11 @@ def _scan_file_for_anyio_run(path: Path) -> list[str]:
         for lineno in bindings.star_import_lines
     ]
     violations.extend(
-        f"{path}:{node.lineno}: disallowed anyio.run call"
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and _is_anyio_run_expr(node.func, bindings)
+        f"{path}:{lineno}: disallowed import of anyio.run" for lineno in bindings.run_import_lines
     )
+    visitor = _AnyioRunVisitor(path, bindings)
+    visitor.visit(tree)
+    violations.extend(visitor.violations)
     return violations
 
 
@@ -385,6 +429,30 @@ def test_no_anyio_run_outside_cli_module() -> None:
             'get_async_backend("asyncio").run(main)\n'
         ),
         'import anyio._core._eventloop as ev\nb = ev.get_async_backend("asyncio")\nb.run(main)\n',
+        (
+            "from functools import partial\n"
+            "import anyio\n"
+            "launch = partial(anyio.run, work)\n"
+            "launch()\n"
+        ),
+        (
+            "from functools import partial\n"
+            "from anyio import run\n"
+            "launch = partial(run, work)\n"
+            "launch()\n"
+        ),
+        "import anyio\n[anyio.run][0](work)\n",
+        (
+            "from functools import partial\n"
+            "import anyio\n"
+            'launch = partial(getattr(anyio, "run"), work)\n'
+        ),
+        (
+            "from functools import partial\n"
+            "from anyio._core._eventloop import get_async_backend\n"
+            'launch = partial(get_async_backend("asyncio").run, work)\n'
+        ),
+        "from anyio import run\n",
         "from anyio import *\n",
     ],
 )
@@ -392,12 +460,12 @@ def test_anyio_run_ast_scan_catches_direct_and_aliased_calls(
     tmp_path: Path,
     snippet: str,
 ) -> None:
-    """Positive control: AST scan catches direct, dotted, aliased, and getattr `anyio.run`."""
+    """Positive control: AST scan catches direct, aliased, getattr, and partial `anyio.run`."""
     offending = tmp_path / "test_bad.py"
     offending.write_text(snippet, encoding="utf-8")
     violations = find_disallowed_anyio_run_calls([offending], allowed_paths=frozenset())
-    assert len(violations) == 1
-    assert "disallowed" in violations[0]
+    assert violations, f"expected violation for:\n{snippet}"
+    assert all("disallowed" in item for item in violations)
 
 
 def test_anyio_run_ast_scan_allows_cli_and_from_thread_and_submodules(tmp_path: Path) -> None:
@@ -408,6 +476,7 @@ def test_anyio_run_ast_scan_allows_cli_and_from_thread_and_submodules(tmp_path: 
 
     allowed_helper = tmp_path / "helper.py"
     allowed_helper.write_text(
+        "from functools import partial\n"
         "import anyio\n"
         "import anyio.from_thread\n"
         "import anyio.lowlevel as al\n"
@@ -415,6 +484,7 @@ def test_anyio_run_ast_scan_allows_cli_and_from_thread_and_submodules(tmp_path: 
         "al.checkpoint()\n"
         "anyio.from_thread.run(coro)\n"
         "run(coro)\n"
+        "p = partial(run, coro)\n"
         "anyio.run_process(['echo'])\n",
         encoding="utf-8",
     )
@@ -470,6 +540,49 @@ async def test_suite_enforces_both_anyio_backends_pass_when_both_run(tmp_path: P
     )
     rc, stdout, stderr = await _run_pytest_on(tmp_path)
     assert rc == 0, f"{stdout}\n{stderr}"
+
+
+@pytest.mark.anyio
+async def test_suite_allows_in_place_mutation_of_parametrized_list(tmp_path: Path) -> None:
+    """Mutating a parametrized list in place does not break logical backend pairing."""
+    _write_proxy_conftest(tmp_path)
+    (tmp_path / "test_mutating.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(scope='session', params=['s0', 's1'])\n"
+        "def session_tag(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "@pytest.mark.anyio\n"
+        "@pytest.mark.parametrize('bucket', [[1], [2]])\n"
+        "async def test_mutates_param(\n"
+        "    session_tag: str,\n"
+        "    bucket: list[int],\n"
+        "    anyio_backend_name: str,\n"
+        ") -> None:\n"
+        "    assert session_tag in {'s0', 's1'}\n"
+        "    bucket.append(len(bucket))\n"
+        "    assert anyio_backend_name in {'asyncio', 'trio'}\n",
+        encoding="utf-8",
+    )
+    rc, stdout, stderr = await _run_pytest_on(tmp_path)
+    assert rc == 0, f"{stdout}\n{stderr}"
+
+    # Skipping one backend on the same mutating test still fails the audit.
+    (tmp_path / "test_mutating.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.anyio\n"
+        "@pytest.mark.parametrize('bucket', [[1], [2]])\n"
+        "async def test_mutates_and_skips_trio(\n"
+        "    bucket: list[int],\n"
+        "    anyio_backend_name: str,\n"
+        ") -> None:\n"
+        "    bucket.append(99)\n"
+        "    if anyio_backend_name == 'trio':\n"
+        "        pytest.skip('skipping trio')\n",
+        encoding="utf-8",
+    )
+    rc_skip, stdout_skip, stderr_skip = await _run_pytest_on(tmp_path)
+    assert rc_skip != 0
+    assert "trio" in stdout_skip + stderr_skip
 
 
 @pytest.mark.anyio
@@ -639,14 +752,30 @@ async def test_unawaited_coroutine_fails_pytest_suite(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_filterwarnings_ignoring_runtimewarning_fails_suite(tmp_path: Path) -> None:
-    """`filterwarnings('ignore::RuntimeWarning')` cannot hide un-awaited coroutines."""
+@pytest.mark.parametrize(
+    "filter_spec",
+    [
+        "ignore::RuntimeWarning",
+        "ignore::pytest.PytestUnraisableExceptionWarning",
+        "ignore::PytestUnraisableExceptionWarning",
+        "ignore::pytest.PytestWarning",
+        "ignore::UserWarning",
+        "ignore::Warning",
+        "ignore",
+        "default::pytest.PytestUnraisableExceptionWarning",
+    ],
+)
+async def test_filterwarnings_ignoring_unawaited_warnings_fails_suite(
+    tmp_path: Path,
+    filter_spec: str,
+) -> None:
+    """`filterwarnings` cannot silence `RuntimeWarning` or `PytestUnraisableExceptionWarning`."""
     _write_proxy_conftest(tmp_path)
     (tmp_path / "test_filtered_coro.py").write_text(
         "import pytest\n\n"
         "async def _coro() -> int:\n"
         "    return 1\n\n"
-        "@pytest.mark.filterwarnings('ignore::RuntimeWarning')\n"
+        f"@pytest.mark.filterwarnings({filter_spec!r})\n"
         "def test_tries_to_silence_coro() -> None:\n"
         "    _coro()\n",
         encoding="utf-8",
@@ -654,6 +783,27 @@ async def test_filterwarnings_ignoring_runtimewarning_fails_suite(tmp_path: Path
     rc, stdout, stderr = await _run_pytest_on(tmp_path)
     assert rc != 0
     assert "filterwarnings" in stdout + stderr
+
+
+@pytest.mark.anyio
+async def test_cli_warning_filter_ignoring_unraisable_warning_fails_suite(
+    tmp_path: Path,
+) -> None:
+    """Passing `-W ignore::pytest.PytestUnraisableExceptionWarning` fails the session."""
+    _write_proxy_conftest(tmp_path)
+    (tmp_path / "test_cli_filtered_coro.py").write_text(
+        "async def _coro() -> int:\n    return 1\n\ndef test_drops_coro() -> None:\n    _coro()\n",
+        encoding="utf-8",
+    )
+    rc, stdout, stderr = await _run_pytest_on(
+        tmp_path,
+        "-W",
+        "ignore::pytest.PytestUnraisableExceptionWarning",
+    )
+    assert rc != 0
+    output = stdout + stderr
+    assert "PytestUnraisableExceptionWarning" in output
+    assert "un-awaited coroutines" in output
 
 
 @pytest.mark.anyio

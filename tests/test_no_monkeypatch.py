@@ -463,6 +463,23 @@ class _MonkeypatchScanner(ast.NodeVisitor):
         """Track async-with `MonkeyPatch.context()` bindings."""
         self._visit_with(node)
 
+    def _classify_getattr_call(self, node: ast.Call) -> str | None:
+        ga = self._is_getattr_call(node)
+        if ga is None:
+            return None
+        target_expr, attr_name = ga
+        if self._is_monkeypatch_instance_expr(target_expr):
+            return f"dynamic lookup `getattr(monkeypatch, {attr_name!r})`"
+        if attr_name == "MonkeyPatch" and self._is_pytest_or_mp_module_expr(target_expr):
+            return "dynamic lookup of pytest.MonkeyPatch"
+        if (
+            attr_name in _ATTR_BUILTINS
+            and isinstance(target_expr, ast.Name)
+            and target_expr.id in self._builtins_aliases
+        ):
+            return f"dynamic lookup of builtin `{attr_name}`"
+        return None
+
     def _classify_call(self, node: ast.Call) -> str | None:
         func = node.func
         if self._is_getfixturevalue_monkeypatch(node):
@@ -484,7 +501,31 @@ class _MonkeypatchScanner(ast.NodeVisitor):
             dotted = _dotted_name(func)
             label = ".".join(dotted) if dotted is not None else "setattr/delattr"
             return f"builtin `{label}` call"
-        return None
+        return self._classify_getattr_call(node)
+
+    def _check_escaping_mp_instances(self, expr: ast.expr | None, kind: str) -> None:
+        if expr is None:
+            return
+        if self._is_monkeypatch_instance_expr(expr):
+            self._record(expr, kind)
+        elif isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            for elt in expr.elts:
+                self._check_escaping_mp_instances(elt, kind)
+        elif isinstance(expr, ast.Dict):
+            for key in expr.keys:
+                self._check_escaping_mp_instances(key, kind)
+            for value in expr.values:
+                self._check_escaping_mp_instances(value, kind)
+
+    def visit_Return(self, node: ast.Return) -> None:
+        """Catch fixtures/helpers returning a monkeypatch instance without a marker."""
+        self._check_escaping_mp_instances(node.value, "returning monkeypatch instance")
+        self.generic_visit(node)
+
+    def visit_Yield(self, node: ast.Yield) -> None:
+        """Catch generator fixtures yielding a monkeypatch instance without a marker."""
+        self._check_escaping_mp_instances(node.value, "yielding monkeypatch instance")
+        self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         """Check calls on `monkeypatch`, `MonkeyPatch`, and `setattr`/`delattr`."""
@@ -493,22 +534,45 @@ class _MonkeypatchScanner(ast.NodeVisitor):
             self._record(node, kind)
         else:
             self.visit(node.func)
+            for arg in node.args:
+                self._check_escaping_mp_instances(arg, "passing monkeypatch instance to call")
+            for kw in node.keywords:
+                self._check_escaping_mp_instances(kw.value, "passing monkeypatch instance to call")
         for arg in node.args:
             self.visit(arg)
         for kw in node.keywords:
             self.visit(kw.value)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        """Catch non-call runtime references to `pytest.MonkeyPatch`."""
+        """Catch non-call references to `MonkeyPatch`, `monkeypatch.<attr>`, or attr builtins."""
         if self._is_monkeypatch_class_expr(node):
             self._record(node, "use of pytest.MonkeyPatch")
+            return
+        if self._is_monkeypatch_instance_expr(node.value):
+            self._record(node, f"reference to monkeypatch.{node.attr}")
+            return
+        if self._is_attr_builtin_expr(node):
+            self._record(node, f"reference to builtin `{node.attr}`")
+            return
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        """Catch non-call lookups such as `__builtins__['setattr']`."""
+        if self._is_attr_builtin_expr(node):
+            self._record(node, "reference to builtin `setattr/delattr`")
             return
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        """Catch non-call runtime references to imported `MonkeyPatch`."""
+        """Catch non-call runtime references to `MonkeyPatch`, monkeypatch methods, or builtins."""
+        if not isinstance(node.ctx, ast.Load):
+            return
         if node.id in self._mp_class_aliases:
             self._record(node, f"use of `{node.id}` (pytest.MonkeyPatch)")
+        elif node.id in self._mp_methods:
+            self._record(node, f"reference to monkeypatch method `{node.id}`")
+        elif node.id in self._attr_builtins:
+            self._record(node, f"reference to builtin `{node.id}`")
 
 
 def scan_file_for_monkeypatches(path: Path) -> list[str]:
@@ -650,6 +714,50 @@ def test_src_directory_is_not_scanned_by_monkeypatch_gate() -> None:
         "import builtins as b\ndef test_a() -> None:\n    b.delattr(obj, 'x')\n",
         "from builtins import setattr as sa\ndef test_a() -> None:\n    sa(obj, 'x', 1)\n",
         "def test_a() -> None:\n    fn = setattr\n    fn(obj, 'x', 1)\n",
+        (
+            "from collections.abc import Callable\n"
+            "import pytest\n\n"
+            "@pytest.fixture\n"
+            "def set_env(monkeypatch: pytest.MonkeyPatch) -> Callable[[str, str], None]:\n"
+            "    return monkeypatch.setenv\n"
+        ),
+        (
+            "import pytest\n\n"
+            "@pytest.fixture\n"
+            "def patcher(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:\n"
+            "    return monkeypatch\n"
+        ),
+        (
+            "from collections.abc import Iterator\n"
+            "import pytest\n\n"
+            "@pytest.fixture\n"
+            "def patcher(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:\n"
+            "    yield monkeypatch\n"
+        ),
+        (
+            "from functools import partial\n"
+            "import pytest\n\n"
+            "def test_a(monkeypatch: pytest.MonkeyPatch) -> None:\n"
+            "    f = partial(monkeypatch.setenv, 'K')\n"
+            "    f('V')\n"
+        ),
+        (
+            "import pytest\n\n"
+            "def test_a(monkeypatch: pytest.MonkeyPatch) -> None:\n"
+            "    helper(monkeypatch)\n"
+        ),
+        (
+            "import pytest\n\n"
+            "@pytest.fixture\n"
+            "def set_env(monkeypatch: pytest.MonkeyPatch) -> object:\n"
+            "    return getattr(monkeypatch, 'setenv')\n"
+        ),
+        (
+            "from functools import partial\n\n"
+            "def test_a() -> None:\n"
+            "    mutate = partial(setattr, obj)\n"
+            "    mutate('x', 1)\n"
+        ),
     ],
 )
 def test_monkeypatch_gate_catches_unmarked_uses(tmp_path: Path, snippet: str) -> None:
@@ -709,10 +817,14 @@ def test_monkeypatch_gate_allows_marked_uses_and_type_annotations(tmp_path: Path
     """Marked uses with non-empty reasons and `MonkeyPatch` type annotations pass."""
     target = tmp_path / "test_good.py"
     target.write_text(
+        "from collections.abc import Callable\n"
         "from typing import TYPE_CHECKING\n"
         "import pytest\n\n"
         "if TYPE_CHECKING:\n"
         "    from pytest import MonkeyPatch\n\n"
+        "@pytest.fixture\n"
+        "def marked_set_env(monkeypatch: pytest.MonkeyPatch) -> Callable[[str, str], None]:\n"
+        "    return monkeypatch.setenv  # monkeypatch: explicit fixture env setter\n\n"
         "def test_marked(monkeypatch: pytest.MonkeyPatch) -> None:\n"
         "    monkeypatch.setenv('X', '1')  # monkeypatch: test env override path\n"
         "    monkeypatch.setattr(  # monkeypatch: multiline reason on open line\n"

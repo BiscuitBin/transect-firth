@@ -27,8 +27,18 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
     "TrioBackend": "trio",
 }
 
-LogicalTestKey = tuple[str, str, str, tuple[tuple[str, str, str, int], ...]]
-_FORBIDDEN_FILTERWARNING_CATEGORIES: frozenset[str] = frozenset({"", "runtimewarning", "warning"})
+LogicalTestKey = tuple[str, str, str, tuple[tuple[str, int], ...]]
+_CATEGORY_FIELD_INDEX = 2
+_FORBIDDEN_FILTERWARNING_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "",
+        "pytestunraisableexceptionwarning",
+        "pytestwarning",
+        "runtimewarning",
+        "userwarning",
+        "warning",
+    }
+)
 
 
 def _shared_anyio_backend(request: pytest.FixtureRequest) -> str:
@@ -57,6 +67,7 @@ class _BackendAuditState:
 
 
 _AUDIT_KEY: pytest.StashKey[_BackendAuditState] = pytest.StashKey()
+_LOGICAL_KEY: pytest.StashKey[LogicalTestKey] = pytest.StashKey()
 _ACTUAL_BACKEND_KEY: pytest.StashKey[str] = pytest.StashKey()
 
 
@@ -86,35 +97,57 @@ def _is_async_test_item(item: pytest.Item) -> bool:
     return inspect.iscoroutinefunction(target)
 
 
-def _strip_backend_from_callspec_id(callspec_id: str, backend: object) -> str:
+def _strip_backend_from_callspec_id(
+    callspec_id: str,
+    backend: object,
+    param_names: Sequence[str] = (),
+) -> str:
     if not isinstance(backend, str) or not backend:
         return callspec_id
-    if callspec_id == backend:
-        return ""
     prefix = f"{backend}-"
-    if callspec_id.startswith(prefix):
-        return callspec_id.removeprefix(prefix)
     suffix = f"-{backend}"
-    if callspec_id.endswith(suffix):
-        return callspec_id.removesuffix(suffix)
-    return callspec_id
+    middle = f"-{backend}-"
+    if callspec_id == backend:
+        result = ""
+    elif param_names and param_names[0] == "anyio_backend" and callspec_id.startswith(prefix):
+        result = callspec_id.removeprefix(prefix)
+    elif param_names and param_names[-1] == "anyio_backend" and callspec_id.endswith(suffix):
+        result = callspec_id.removesuffix(suffix)
+    elif middle in callspec_id:
+        result = callspec_id.replace(middle, "-", 1)
+    elif callspec_id.startswith(prefix):
+        result = callspec_id.removeprefix(prefix)
+    elif callspec_id.endswith(suffix):
+        result = callspec_id.removesuffix(suffix)
+    else:
+        result = callspec_id
+    return result
 
 
-def _logical_key(item: pytest.Function) -> LogicalTestKey | None:
+def _collection_logical_key(item: pytest.Function) -> LogicalTestKey | None:
+    """Build an immutable collection-time logical key without calling `repr()` on mutable values.
+
+    Returns:
+        Immutable key identifying a logical test case across backends, or `None`.
+    """
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return None
     backend = callspec.params.get("anyio_backend")
-    stripped_id = _strip_backend_from_callspec_id(str(callspec.id), backend)
-    non_backend_params = tuple(
+    stripped_id = _strip_backend_from_callspec_id(
+        str(callspec.id),
+        backend,
+        tuple(callspec.params),
+    )
+    param_identities = tuple(
         sorted(
-            (name, type(val).__qualname__, repr(val), id(val))
+            (name, id(val))
             for name, val in callspec.params.items()
             if name not in PROTECTED_FIXTURE_NAMES
         )
     )
     parent_id = item.parent.nodeid if item.parent is not None else ""
-    return (parent_id, item.originalname, stripped_id, non_backend_params)
+    return (parent_id, item.originalname, stripped_id, param_identities)
 
 
 def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -> None:
@@ -148,9 +181,26 @@ def _silences_unawaited_coroutine_warning(spec: str) -> bool:
     action = parts[0].lower() if parts else ""
     if action not in {"ignore", "default", "once", "module", "always"}:
         return False
-    category = parts[2].lower() if len(parts) > 2 else ""  # ruff: ignore[magic-value-comparison]  warnings filter field index 2 is category
+    category = parts[_CATEGORY_FIELD_INDEX].lower() if len(parts) > _CATEGORY_FIELD_INDEX else ""
     category_short = category.rsplit(".", 1)[-1]
     return category_short in _FORBIDDEN_FILTERWARNING_CATEGORIES
+
+
+def _check_session_warning_filters(session: pytest.Session, errors: list[str]) -> None:
+    ini_filters = session.config.getini("filterwarnings")
+    if isinstance(ini_filters, list):
+        errors.extend(
+            f"pytest.ini filterwarnings({spec!r}) may hide un-awaited coroutines"
+            for spec in ini_filters
+            if isinstance(spec, str) and _silences_unawaited_coroutine_warning(spec)
+        )
+    cli_filters = getattr(session.config.option, "pythonwarnings", None)
+    if isinstance(cli_filters, list):
+        errors.extend(
+            f"pytest -W {spec!r} may hide un-awaited coroutines"
+            for spec in cli_filters
+            if isinstance(spec, str) and _silences_unawaited_coroutine_warning(spec)
+        )
 
 
 def _inspect_item(
@@ -178,7 +228,7 @@ def _inspect_item(
         return
 
     assert isinstance(item, pytest.Function)
-    key = _logical_key(item)
+    key = _collection_logical_key(item)
     callspec = getattr(item, "callspec", None)
     backend = callspec.params.get("anyio_backend") if callspec is not None else None
     if key is None or not isinstance(backend, str) or backend not in EXPECTED_BACKENDS:
@@ -186,6 +236,7 @@ def _inspect_item(
             f"{item.nodeid}: async test did not bind shared anyio_backend ({backend!r})"
         )
         return
+    item.stash[_LOGICAL_KEY] = key
     label = f"{key[0]}::{key[1]}[{key[2]}]" if key[2] else f"{key[0]}::{key[1]}"
     state.expected.setdefault(key, label)
 
@@ -212,8 +263,9 @@ def _collect_leaked_coroutines(errors: list[str]) -> None:
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_finish(session: pytest.Session) -> None:
-    """Check collected items and loaded plugins for backend overrides or local parametrization."""
+    """Check collected items, warning filters, and loaded plugins for policy violations."""
     state = _state(session)
+    _check_session_warning_filters(session, state.errors)
     seen_ids: set[int] = set()
     for plugin in session.config.pluginmanager.get_plugins():
         if id(plugin) not in seen_ids:
@@ -304,7 +356,7 @@ def pytest_runtest_makereport(
     item: pytest.Item,
     call: pytest.CallInfo[None],
 ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
-    """Record the executed backend for every executed (non-skipped or xfailed) async test call.
+    """Record the executed backend using the immutable logical key stashed at collection.
 
     Returns:
         The `pytest.TestReport` produced for the test phase.
@@ -312,8 +364,7 @@ def pytest_runtest_makereport(
     report = yield
     executed_call = not report.skipped or hasattr(report, "wasxfail")
     if call.when == "call" and _is_async_test_item(item) and executed_call:
-        assert isinstance(item, pytest.Function)
-        key = _logical_key(item)
+        key = item.stash.get(_LOGICAL_KEY, None)
         actual_backend = item.stash.get(_ACTUAL_BACKEND_KEY, None)
         if key is not None and actual_backend is not None:
             _state(item.session).executed.setdefault(key, set()).add(actual_backend)

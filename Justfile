@@ -42,7 +42,7 @@ lock:
 # Verify uv.lock matches pyproject.toml and contains no denied packages, offline.
 lock-check:
     uv lock --check --offline
-    uv run --frozen python scripts/check_lockfile.py
+    uv run --frozen --offline python scripts/check_lockfile.py
 
 # ----------------------------------------------------------------- format ---
 
