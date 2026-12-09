@@ -404,7 +404,7 @@ async def test_pyproject_and_real_uv_lock_pass_deny_list() -> None:
 
     for spec in declared:
         match = _DEP_NAME_RE.match(spec)
-        assert match is not None, f"unparseable dependency spec: {spec!r}"
+        assert match is not None, f"unparsable dependency spec: {spec!r}"
         normalized = mod.normalize_name(match.group(1))
         assert normalized not in mod.DENIED_PACKAGES, f"denied dependency declared: {spec!r}"
         assert "mock" not in normalized, f"mock library declared in pyproject.toml: {spec!r}"

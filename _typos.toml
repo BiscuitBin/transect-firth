@@ -2,8 +2,16 @@
 extend-exclude = [".venv/", "ai_tmp/", "build/", "dist/", "uv.lock"]
 
 [default.extend-identifiers]
-# Ruff's flake8-copyright prefix and rule code, referenced in ruff.toml, tickets, and tests.
+# Ruff's flake8-copyright prefix and rule codes (upper- and lower-case), referenced in ruff.toml,
+# scripts/check_py_lint.py, tickets, and policy tests.
 CPY = "CPY"
+CPY0 = "CPY0"
+CPY00 = "CPY00"
 CPY001 = "CPY001"
-# Standard-library `os.spawnve`, listed in ticket 02's banned-API table.
+cpy = "cpy"
+cpy0 = "cpy0"
+cpy00 = "cpy00"
+cpy001 = "cpy001"
+# Standard-library `os.spawnve` and its positive-control fixture filename from ticket 02.
 spawnve = "spawnve"
+banned_os_spawnve = "banned_os_spawnve"
