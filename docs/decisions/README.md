@@ -1,0 +1,58 @@
+# Architecture decisions
+
+Short records of architectural and tooling choices that a future contributor might question.
+
+## Format
+
+Create a file named `NNNN-slug.md` using the next four-digit number. Never renumber existing accepted records; to change a decision, add a new record and mark the old one `Superseded` with a link to its replacement.
+
+`Status` is one of `Proposed`, `Accepted`, or `Superseded`. Keep each record short and use this structure:
+
+```markdown
+# NNNN: Title
+
+## Status
+
+Proposed | Accepted | Superseded
+
+## Context
+
+Why this choice came up and what constraints apply.
+
+## Decision
+
+What we chose.
+
+## Consequences
+
+Trade-offs, costs, and what would prompt revisiting the choice.
+```
+
+Add each new record to the index below.
+
+## Index
+
+| Record | Status | Decision |
+| --- | --- | --- |
+| [0001](0001-toolchain.md) | Accepted | Toolchain: `uv`, `hatchling`, `just`, and `prek` |
+| [0002](0002-python-floor.md) | Accepted | Python 3.14 floor, 3.15 tooling interpreter, and CI on both |
+| [0003](0003-dependency-pinning-policy.md) | Accepted | Dependency pinning policy |
+| [0004](0004-no-biscuit-games-tooling.md) | Accepted | Self-contained tooling without `biscuit-games-tooling` |
+| [0005](0005-httpx2-over-httpx.md) | Accepted | Use `httpx2` instead of `httpx` |
+
+### Planned records (owned by other tickets)
+
+Other bootstrap and spike tickets author and number these records when they land (taking the next available `NNNN` number on rebase):
+
+| Owner | Status when opened | Planned decision record |
+| --- | --- | --- |
+| Bootstrap 02 | Accepted | Structured concurrency (`anyio` task groups, threads, processes, cancel scopes) |
+| Bootstrap 02 | Accepted | Test doubles and monkeypatching (no mocks; `httpx2` transports; hand-written fakes; `# monkeypatch:` marker) |
+| Bootstrap 05 | Accepted | Secrets scanner (`gitleaks` over `ripsecrets`) and `taplo` (also updating [0001](0001-toolchain.md) with the `taplo` pin) |
+| Bootstrap 06 | Accepted | Allium specifications and the `alliumpy` spec gate |
+| Bootstrap 07 | Accepted | Module boundaries and layers with `tach` |
+| Bootstrap 13 | Accepted | Container image (`wolfi-base`, Python version, non-root user, wheel-based multi-stage build) |
+| Bootstrap 14 | Accepted | Release targets (GHCR for the image, GitHub release for distributions, no PyPI) |
+| Receiver spike 01 | Proposed | Embeddable or host-managed S3-compatible object store for uploads |
+| Receiver spike 02 | Proposed | HTTP server stack and command-line framework |
+| Receiver spike 03 | Proposed | Pact for the push contract |

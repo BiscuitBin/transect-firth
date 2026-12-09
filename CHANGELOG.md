@@ -1,0 +1,13 @@
+# Changelog
+
+All notable changes to `transect-firth` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) using canonical [PEP 440](https://peps.python.org/pep-0440/) versions. While the major version is `0`, breaking changes may appear in minor releases. Nothing has been published yet, so there is no released version section.
+
+## [Unreleased]
+
+### Added
+
+- Installable `transect-firth` package skeleton (`transect_firth.__version__` read from installed metadata, `py.typed`, Apache-2.0 licence metadata, zero runtime dependencies) and stdlib `argparse` CLI entry point supporting `--help`, `--version`, and `python -m transect_firth --version`.
+- Self-contained developer toolchain (`uv`, `hatchling`, `just`, `just initialize`, `just format`, and offline read-only `just check` via `scripts/check.py`) with `ruff` (linter preview enabled, copyright notice enforcement), strict `mypy`, and `pytest` running async tests on both `asyncio` and `trio` through a shared `anyio_backend` fixture.
+- Agent and contributor documentation (`AGENTS.md`, `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`), Transect domain terminology (`docs/terminology.md`), and initial architecture decision records (`docs/decisions/`).
