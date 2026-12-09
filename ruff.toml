@@ -2,6 +2,9 @@
 target-version = "py314"
 line-length = 99
 src = ["src", "tests"]
+# Normal discovery skips deliberately broken controls; leave force-exclude at its
+# false default so explicitly named positive controls still run.
+extend-exclude = ["tests/fixtures/py-lint-violation"]
 
 [lint]
 # Linter preview, at the maintainer's request: ALL also selects rules ruff has not stabilised.
@@ -28,6 +31,44 @@ notice-rgx = "\\A(#!.*\\n)?# Copyright \\d{4}(-\\d{4})? Steven Cutting\\n# SPDX-
 [lint.flake8-tidy-imports]
 # Absolute imports only, so a module reads the same wherever it is moved.
 ban-relative-imports = "all"
+
+# Banned in src and tests. scripts/ruff.toml repeats this table without "subprocess"; a test
+# proves the two tables differ by that entry alone.
+[lint.flake8-tidy-imports.banned-api]
+# Structured concurrency: anyio owns tasks, threads and processes (decision record).
+"asyncio".msg = "Use anyio; every task lives in an anyio task group."
+"trio".msg = "Use anyio; tests pick a backend through the anyio pytest plugin."
+"threading".msg = "Use anyio.to_thread, anyio.from_thread or a blocking portal."
+"_thread".msg = "Use anyio.to_thread, anyio.from_thread or a blocking portal."
+"concurrent.futures".msg = "Use anyio.to_thread or anyio.to_process."
+"concurrent.interpreters".msg = "Use anyio.to_thread or anyio.to_process."
+"multiprocessing".msg = "Use anyio.to_process or anyio.open_process."
+"subprocess".msg = "Use anyio.run_process or anyio.open_process; only scripts/ may import it."
+"os.fork".msg = "Use anyio.open_process."
+"os.forkpty".msg = "Use anyio.open_process."
+"os.system".msg = "Use anyio.run_process."
+"os.popen".msg = "Use anyio.run_process or anyio.open_process."
+"os.spawnl".msg = "Use anyio.open_process."
+"os.spawnle".msg = "Use anyio.open_process."
+"os.spawnlp".msg = "Use anyio.open_process."
+"os.spawnlpe".msg = "Use anyio.open_process."
+"os.spawnv".msg = "Use anyio.open_process."
+"os.spawnve".msg = "Use anyio.open_process."
+"os.spawnvp".msg = "Use anyio.open_process."
+"os.spawnvpe".msg = "Use anyio.open_process."
+"os.posix_spawn".msg = "Use anyio.open_process."
+"os.posix_spawnp".msg = "Use anyio.open_process."
+"pty.fork".msg = "Use anyio.open_process."
+"pty.spawn".msg = "Use anyio.run_process or anyio.open_process."
+# Test tools: pytest only, and no mocks (decision record).
+"unittest".msg = "Use pytest; unittest is not used in this project."
+"unittest.mock".msg = "Do not mock; fake at the boundary: httpx2 transports, or a small fake."
+"mock".msg = "Do not mock; fake at the boundary: httpx2 transports, or a small fake."
+"pytest_mock".msg = "Do not mock; fake at the boundary: httpx2 transports, or a small fake."
+"asynctest".msg = "Use pytest with the anyio plugin; asynctest is built on unittest."
+# HTTP.
+"httpx".msg = "Use httpx2; httpx is unmaintained."
+"respx".msg = "Fake HTTP with httpx2's own transports; respx only patches httpx."
 
 [lint.per-file-ignores]
 "tests/**" = [
