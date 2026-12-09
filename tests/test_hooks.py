@@ -44,6 +44,7 @@ MUTATING_BUILTIN_IDS = frozenset(
 REQUIRED_REPORT_HOOK_IDS = (
     "gitleaks",
     "detect-private-key",
+    "staged-secret-scan",
     "check-added-large-files",
     "check-case-conflict",
     "check-executables-have-shebangs",
@@ -466,9 +467,11 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     assert "types: [text]" not in gitleaks_slice
 
     # Secret scans must run before source-printing hooks and verify-lychee before lychee.
-    assert text.index("id: gitleaks") < text.index("id: py-lint")
-    assert text.index("id: detect-private-key") < text.index("id: py-lint")
-    assert text.index("id: gitleaks") < text.index("id: typos")
+    assert text.index("id: gitleaks") < text.index("id: detect-private-key")
+    assert text.index("id: detect-private-key") < text.index("id: staged-secret-scan")
+    assert text.index("id: staged-secret-scan") < text.index("id: check-added-large-files")
+    assert text.index("id: staged-secret-scan") < text.index("id: py-lint")
+    assert text.index("id: staged-secret-scan") < text.index("id: typos")
     assert text.index("id: verify-lychee") < text.index("id: lychee")
 
     # HOOK_COMMAND clears env overrides and scopes commit hooks to staged inputs.
@@ -2158,3 +2161,232 @@ async def test_secret_scan_catches_assume_unchanged_and_skip_worktree_index_secr
     assert "REDACTED" in del_out
     assert fake_token not in del_out
     assert token_body not in del_out
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("index_flag", ["--assume-unchanged", "--skip-worktree"])
+async def test_commit_hook_blocks_assume_unchanged_and_skip_worktree_index_secrets(
+    tmp_path: Path,
+    index_flag: str,
+) -> None:
+    """Real commits with `--assume-unchanged` or `--skip-worktree` secrets are blocked redacted."""
+    repo = await _init_full_repo_for_gate(tmp_path / f"commit-{index_flag.lstrip('-')}")
+    install_proc = await _run_proc(
+        [sys.executable, str(repo / "scripts" / "install_hooks.py"), "--skip-prepare"],
+        cwd=repo,
+    )
+    assert install_proc.returncode == 0, install_proc.stdout + install_proc.stderr
+
+    path_env = {"PATH": f"{Path(_just_bin()).parent}{os.pathsep}{_clean_env()['PATH']}"}
+    head_before = (await _run_git_clean(repo, "rev-parse", "HEAD")).stdout.strip()
+
+    # 1. Stage a Python file with a fake token, hide worktree edits via the index flag, and
+    #    overwrite the working tree with a lint-failing clean file: commit must block in
+    #    redacted `staged-secret-scan` before `py-lint` ever runs.
+    fake_token, token_body = _make_fake_github_token(
+        ("2V7m", "L9pQ", "4xR1", "kT6n", "C8bY", "3wZ5", "dF0h", "J6sK", "1uM4"),
+    )
+    hidden_py = repo / "src" / "transect_firth" / "hidden_flag.py"
+    hidden_py.write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Hidden index token."""\n\n'
+        f'API_TOKEN = "{fake_token}"\n',
+        encoding="utf-8",
+    )
+    await _run_git_clean(repo, "add", "src/transect_firth/hidden_flag.py")
+    await _run_git_clean(repo, "update-index", index_flag, "src/transect_firth/hidden_flag.py")
+    hidden_py.write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Clean on disk with a lint violation."""\n\n'
+        "import sys\n",
+        encoding="utf-8",
+    )
+    commit_proc = await _run_git_clean(
+        repo,
+        "commit",
+        "-m",
+        "attempt commit with flagged index secret",
+        check_ok=False,
+        extra_env=path_env,
+    )
+    commit_out = commit_proc.stdout + commit_proc.stderr
+    assert commit_proc.returncode != 0
+    assert (await _run_git_clean(repo, "rev-parse", "HEAD")).stdout.strip() == head_before
+    assert "REDACTED" in commit_out
+    assert fake_token not in commit_out
+    assert token_body not in commit_out
+    assert "unused-import" not in commit_out
+
+    # 2. Staged private key deleted on disk under the index flag is also blocked before commit.
+    await _run_git_clean(
+        repo,
+        "rm",
+        "--sparse",
+        "-f",
+        "--cached",
+        "src/transect_firth/hidden_flag.py",
+    )
+    hidden_py.unlink()
+    key_file = repo / "hidden_key.txt"
+    key_header = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+    key_footer = "-----END " + "OPENSSH PRIVATE KEY-----"
+    key_file.write_text(f"{key_header}\nfake-key-material\n{key_footer}\n", encoding="utf-8")
+    await _run_git_clean(repo, "add", key_file.name)
+    await _run_git_clean(repo, "update-index", index_flag, key_file.name)
+    key_file.unlink()
+    key_commit = await _run_git_clean(
+        repo,
+        "commit",
+        "-m",
+        "attempt commit with deleted flagged private key",
+        check_ok=False,
+        extra_env=path_env,
+    )
+    assert key_commit.returncode != 0
+    assert (await _run_git_clean(repo, "rev-parse", "HEAD")).stdout.strip() == head_before
+    assert "fake-key-material" not in (key_commit.stdout + key_commit.stderr)
+
+
+@pytest.mark.anyio
+async def test_staged_index_secret_scan_respects_git_index_file(tmp_path: Path) -> None:
+    """`scripts/secret_scan.py --staged-index` reads blobs from active `GIT_INDEX_FILE`."""
+    repo = await _init_hook_test_repo(
+        tmp_path / "alt-index-repo",
+        (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
+    )
+    fake_token, token_body = _make_fake_github_token(
+        ("9K4p", "W7mQ", "1vL8", "rT3x", "N5bY", "6cZ2", "dF0h", "J8sK", "3uM7"),
+    )
+    alt_index = tmp_path / "custom.index"
+    shutil.copyfile(repo / ".git" / "index", alt_index)
+
+    target = repo / "only_in_alt_index.txt"
+    target.write_text(f'API_TOKEN = "{fake_token}"\n', encoding="utf-8")
+    await _run_git_clean(
+        repo,
+        "add",
+        target.name,
+        extra_env={"GIT_INDEX_FILE": str(alt_index)},
+    )
+    target.write_text("clean on disk\n", encoding="utf-8")
+
+    # Default index does not contain `only_in_alt_index.txt`; `GIT_INDEX_FILE` does.
+    default_proc = await _run_proc(
+        [sys.executable, str(SECRET_SCAN_SCRIPT), "--staged-index"],
+        cwd=repo,
+    )
+    assert default_proc.returncode == 0, default_proc.stdout + default_proc.stderr
+
+    alt_proc = await _run_proc(
+        [sys.executable, str(SECRET_SCAN_SCRIPT), "--staged-index"],
+        cwd=repo,
+        extra_env={
+            "GIT_INDEX_FILE": str(alt_index),
+            "TRANSECT_FIRTH_HOOK_SCOPE": "staged",
+        },
+    )
+    alt_out = alt_proc.stdout + alt_proc.stderr
+    assert alt_proc.returncode != 0
+    assert "REDACTED" in alt_out
+    assert fake_token not in alt_out
+    assert token_body not in alt_out
+
+
+@pytest.mark.anyio
+async def test_commit_mypy_prescans_imported_untracked_draft_before_type_comment_echo(
+    tmp_path: Path,
+) -> None:
+    """Commit-time `py-typecheck` pre-scans importable untracked drafts before mypy runs."""
+    repo = await _init_full_repo_for_gate(tmp_path / "mypy-import-repo")
+    install_proc = await _run_proc(
+        [sys.executable, str(repo / "scripts" / "install_hooks.py"), "--skip-prepare"],
+        cwd=repo,
+    )
+    assert install_proc.returncode == 0, install_proc.stdout + install_proc.stderr
+
+    fake_token, token_body = _make_fake_github_token(
+        ("3M8k", "Q4vW", "7pL2", "tR9x", "D1bY", "5cZ6", "dF0h", "J7sK", "8uM2"),
+    )
+    (repo / "src" / "transect_firth" / "untracked_draft_mod.py").write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Untracked draft imported by a staged file."""\n\n'
+        f"VALUE = 1  # type: {fake_token}\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "transect_firth" / "caller_mod.py").write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Staged module importing an untracked draft."""\n\n'
+        "from transect_firth.untracked_draft_mod import VALUE\n\n"
+        "TOTAL: int = VALUE\n",
+        encoding="utf-8",
+    )
+    await _run_git_clean(repo, "add", "src/transect_firth/caller_mod.py")
+    head_before = (await _run_git_clean(repo, "rev-parse", "HEAD")).stdout.strip()
+    path_env = {"PATH": f"{Path(_just_bin()).parent}{os.pathsep}{_clean_env()['PATH']}"}
+
+    commit_proc = await _run_git_clean(
+        repo,
+        "commit",
+        "-m",
+        "import untracked draft with secret type comment",
+        check_ok=False,
+        extra_env=path_env,
+    )
+    commit_out = commit_proc.stdout + commit_proc.stderr
+    assert commit_proc.returncode != 0
+    assert (await _run_git_clean(repo, "rev-parse", "HEAD")).stdout.strip() == head_before
+    assert "REDACTED" in commit_out
+    assert fake_token not in commit_out
+    assert token_body not in commit_out
+    assert "syntax error in type comment" not in commit_out
+
+
+@pytest.mark.anyio
+async def test_toml_check_rejects_glob_metacharacter_staged_paths(tmp_path: Path) -> None:
+    """Scoped `check_toml.py` rejects TOML paths with glob metacharacters instead of expanding."""
+    repo = await _init_full_repo_for_gate(tmp_path / "toml-glob-repo")
+    install_proc = await _run_proc(
+        [sys.executable, str(repo / "scripts" / "install_hooks.py"), "--skip-prepare"],
+        cwd=repo,
+    )
+    assert install_proc.returncode == 0, install_proc.stdout + install_proc.stderr
+
+    # Clean `a1.toml` would match unescaped glob `a[1].toml`, hiding bad `a[1].toml`.
+    (repo / "a1.toml").write_text("good = 1\n", encoding="utf-8")
+    (repo / "a[1].toml").write_text("bad   =   1\n", encoding="utf-8")
+    (repo / "a_untracked.toml").write_text("untracked   =   1\n", encoding="utf-8")
+    await _run_git_clean(repo, "add", "a[1].toml")
+
+    head_before = (await _run_git_clean(repo, "rev-parse", "HEAD")).stdout.strip()
+    path_env = {"PATH": f"{Path(_just_bin()).parent}{os.pathsep}{_clean_env()['PATH']}"}
+    commit_proc = await _run_git_clean(
+        repo,
+        "commit",
+        "-m",
+        "attempt bracket toml filename",
+        check_ok=False,
+        extra_env=path_env,
+    )
+    commit_out = commit_proc.stdout + commit_proc.stderr
+    assert commit_proc.returncode != 0
+    assert (await _run_git_clean(repo, "rev-parse", "HEAD")).stdout.strip() == head_before
+    assert "glob metacharacter" in commit_out
+
+    # Wildcard filename `a*b.toml` is also rejected before taplo can expand to other files.
+    await _run_git_clean(repo, "reset", "HEAD", "--", "a[1].toml")
+    (repo / "a[1].toml").unlink()
+    (repo / "a*b.toml").write_text("good = 1\n", encoding="utf-8")
+    await _run_git_clean(repo, "add", "a*b.toml")
+    star_proc = await _run_proc(
+        [sys.executable, str(repo / "scripts" / "check_toml.py")],
+        cwd=repo,
+        extra_env={"TRANSECT_FIRTH_HOOK_SCOPE": "staged"},
+    )
+    star_out = star_proc.stdout + star_proc.stderr
+    assert star_proc.returncode != 0
+    assert "glob metacharacter" in star_out
+    assert "a_untracked.toml" not in star_out

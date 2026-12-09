@@ -279,6 +279,44 @@ def _run_py_lint(repo_root: Path, git_bin: str, scope: str) -> None:
     )
 
 
+def _list_importable_python_paths(git_bin: str, repo_root: Path) -> list[str]:
+    """Return tracked and non-ignored untracked regular Python files mypy may import.
+
+    Honours only the repository's root `.gitignore` so nested `.gitignore` files or global
+    excludes cannot hide secrets from the redacted pre-scan before `mypy` follows imports.
+
+    Returns:
+        Sorted list of repo-relative `.py`/`.pyi` paths.
+
+    Raises:
+        RuntimeError: If `git ls-files` fails.
+    """
+    ls_args = [
+        "-c",
+        f"core.excludesFile={os.devnull}",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+    ]
+    root_gitignore = repo_root / ".gitignore"
+    if root_gitignore.is_file():
+        ls_args.append(f"--exclude-from={root_gitignore}")
+    proc = _run_git(git_bin, repo_root, *ls_args)
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"hook-scope: failed to list importable Python files: {detail}"
+        raise RuntimeError(msg)
+    paths = sorted({os.fsdecode(entry) for entry in proc.stdout.split(b"\x00") if entry})
+    return [
+        path
+        for path in paths
+        if _is_python_file(path)
+        and not (repo_root / path).is_symlink()
+        and (repo_root / path).is_file()
+    ]
+
+
 def _run_py_typecheck(repo_root: Path, git_bin: str, scope: str) -> None:
     """Run mypy strict checks for the requested hook scope."""
     roots, exclude_re = _read_mypy_scope(repo_root)
@@ -290,27 +328,30 @@ def _run_py_typecheck(repo_root: Path, git_bin: str, scope: str) -> None:
                 for path in _list_tracked_paths(git_bin, repo_root)
                 if _matches_mypy_scope(path, roots, exclude_re)
             ]
-            _prescan_secrets(repo_root, targets)
         else:
             targets = [path for path in staged if _matches_mypy_scope(path, roots, exclude_re)]
-    elif scope == "tracked":
-        targets = [
-            path
-            for path in _list_tracked_paths(git_bin, repo_root)
-            if _matches_mypy_scope(path, roots, exclude_re)
-        ]
     else:
-        # Direct `prek run` / `just py-typecheck-hook` without a caller scope stays strictly on
-        # tracked files (never untracked drafts) and pre-scans secrets before invoking mypy.
         targets = [
             path
             for path in _list_tracked_paths(git_bin, repo_root)
             if _matches_mypy_scope(path, roots, exclude_re)
         ]
-        _prescan_secrets(repo_root, targets)
 
     if not targets:
         return
+
+    # mypy follows imports into live-checkout modules (including untracked drafts), where a
+    # malformed `# type:` comment can echo raw source text. Run a redacted pre-scan over all
+    # importable Python files (or any untracked non-ignored ones in `just lint`, where tracked
+    # files were already scanned) before invoking mypy.
+    importable = _list_importable_python_paths(git_bin, repo_root)
+    if scope == "tracked":
+        tracked_set = set(_list_tracked_paths(git_bin, repo_root))
+        prescan_targets = [path for path in importable if path not in tracked_set]
+    else:
+        prescan_targets = importable
+    _prescan_secrets(repo_root, prescan_targets)
+
     mypy_bin = _resolve_tool("mypy")
     cli_targets = [_normalize_cli_path(path) for path in targets]
     _run_checked_tool([mypy_bin, "--", *cli_targets], repo_root, "mypy")

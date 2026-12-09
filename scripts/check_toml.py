@@ -14,6 +14,7 @@ EMPTY_SCHEMA_JSON = "{}\n"
 SCOPE_ENV_VAR = "TRANSECT_FIRTH_HOOK_SCOPE"
 BATCH_SIZE = 200
 SECRET_HOOK_IDS = ("gitleaks", "detect-private-key")
+_TAPLO_GLOB_METACHARS = frozenset("*?[]{}")
 INSTALL_HOOKS_SCRIPT = Path(__file__).resolve().with_name("install_hooks.py")
 
 
@@ -205,6 +206,21 @@ def run_toml_format(cwd: Path, *, taplo_bin: str | None = None) -> None:
         raise RuntimeError(msg)
 
 
+def _validate_scoped_toml_paths(targets: list[str]) -> None:
+    """Reject TOML paths with glob metacharacters that `taplo 0.10.0` would expand after `--`.
+
+    Raises:
+        RuntimeError: If any target path contains a glob metacharacter.
+    """
+    for rel_path in targets:
+        if any(char in _TAPLO_GLOB_METACHARS for char in rel_path):
+            msg = (
+                "toml-check: refusing TOML path containing glob metacharacter(s) "
+                f"(taplo expands CLI globs): {rel_path}"
+            )
+            raise RuntimeError(msg)
+
+
 def run_toml_check(
     cwd: Path,
     *,
@@ -217,8 +233,10 @@ def run_toml_check(
         RuntimeError: If verification, formatting, or linting fails.
     """
     targets = _scoped_toml_targets(cwd, scope)
-    if targets is not None and not targets:
-        return
+    if targets is not None:
+        if not targets:
+            return
+        _validate_scoped_toml_paths(targets)
 
     taplo = taplo_bin or _resolve_verified_taplo()
     env, config_args = _taplo_env_and_config_args(cwd)

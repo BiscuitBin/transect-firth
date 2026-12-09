@@ -38,6 +38,21 @@ repos:
   - repo: builtin
     hooks:
       - id: detect-private-key
+
+  # Scan staged blobs directly from the active Git index (respecting GIT_INDEX_FILE)
+  # before any source-printing hook so credentials hidden behind assume-unchanged or
+  # skip-worktree with a clean working copy are never committed.
+  - repo: local
+    hooks:
+      - id: staged-secret-scan
+        name: staged index secret scan
+        entry: uv run --frozen --offline --no-sync python scripts/secret_scan.py --staged-index
+        language: system
+        pass_filenames: false
+        always_run: true
+
+  - repo: builtin
+    hooks:
       - id: check-added-large-files
         args: [--maxkb=768, --enforce-all]
       - id: check-case-conflict
