@@ -145,13 +145,22 @@ async def _run_isolated_import_probe(
     return (result.returncode, report, stderr)
 
 
-@pytest.mark.anyio
-async def test_import_loads_only_standard_library(tmp_path: Path) -> None:
-    """`import transect_firth` under `python -I -S` loads nothing outside the stdlib."""
-    isolated_root = _stage_isolated_package_root(tmp_path)
-    rc, report, stderr = await _run_isolated_import_probe(isolated_root, "transect_firth")
+def _dev_site_packages() -> tuple[Path, ...]:
+    """Return deduplicated `purelib`/`platlib` paths for the active dev environment.
 
-    assert rc == 0, stderr
+    Returns:
+        Tuple of existing site-packages paths for the active interpreter.
+    """
+    candidates = [
+        Path(path).resolve()
+        for scheme_key in ("purelib", "platlib")
+        if (path := sysconfig.get_path(scheme_key))
+    ]
+    return tuple(dict.fromkeys(candidates))
+
+
+def _assert_stdlib_only_report(report: dict[str, object] | None) -> None:
+    """Assert that a `-I -S` probe report contains no site module and no third-party imports."""
     assert report is not None
     assert report["non_stdlib"] == []
     modules = report["modules"]
@@ -165,8 +174,49 @@ async def test_import_loads_only_standard_library(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_import_loads_only_standard_library(tmp_path: Path) -> None:
+    """`import transect_firth` under `python -I -S` loads only stdlib, with or without dev site."""
+    isolated_root = _stage_isolated_package_root(tmp_path)
+
+    # Run 1: strictly isolated (no site-packages on sys.path).
+    isolated_rc, isolated_report, isolated_err = await _run_isolated_import_probe(
+        isolated_root,
+        "transect_firth",
+    )
+    assert isolated_rc == 0, isolated_err
+    _assert_stdlib_only_report(isolated_report)
+
+    # Run 2: `-I -S` with dev site-packages appended so conditional `try: import <dep>` blocks
+    # would resolve if present, while site/.pth startup hooks stay disabled.
+    dev_rc, dev_report, dev_err = await _run_isolated_import_probe(
+        isolated_root,
+        "transect_firth",
+        *_dev_site_packages(),
+    )
+    assert dev_rc == 0, dev_err
+    _assert_stdlib_only_report(dev_report)
+
+
+def _flagged_third_party_names(report: dict[str, object] | None) -> set[str]:
+    """Extract flagged non-stdlib module names from a `-I -S` probe report.
+
+    Returns:
+        Set of non-stdlib module names recorded by the probe.
+    """
+    assert report is not None
+    modules = report["modules"]
+    assert isinstance(modules, list)
+    assert "site" not in modules
+    non_stdlib = report["non_stdlib"]
+    assert isinstance(non_stdlib, list)
+    return {
+        str(entry["name"]) for entry in non_stdlib if isinstance(entry, dict) and "name" in entry
+    }
+
+
+@pytest.mark.anyio
 async def test_import_probe_fails_when_module_imports_third_party(tmp_path: Path) -> None:
-    """Negative control: the `-I -S` probe catches a module that imports a third-party package."""
+    """Negative control: `-I -S` probes catch an unconditional third-party import."""
     probe_dir = tmp_path / "bad_pkg_root"
     await anyio.Path(probe_dir).mkdir()
     await anyio.Path(probe_dir / "bad_dep.py").write_text("import anyio\n", encoding="utf-8")
@@ -181,19 +231,39 @@ async def test_import_probe_fails_when_module_imports_third_party(tmp_path: Path
     assert "ModuleNotFoundError" in isolated_err
     assert "anyio" in isolated_err
 
-    # Even when site-packages is explicitly exposed, the full sys.modules audit flags anyio.
-    purelib = Path(sysconfig.get_path("purelib"))
+    # With dev site-packages appended under `-I -S`, the full sys.modules audit flags anyio.
     exposed_rc, exposed_report, exposed_err = await _run_isolated_import_probe(
         probe_dir,
         "bad_dep",
-        purelib,
+        *_dev_site_packages(),
     )
     assert exposed_rc == 0, exposed_err
-    assert exposed_report is not None
-    non_stdlib = exposed_report["non_stdlib"]
-    assert isinstance(non_stdlib, list)
-    flagged_names = {entry["name"] for entry in non_stdlib if isinstance(entry, dict)}
-    assert "anyio" in flagged_names
+    assert "anyio" in _flagged_third_party_names(exposed_report)
+
+
+@pytest.mark.anyio
+async def test_import_probe_catches_conditional_third_party_import(tmp_path: Path) -> None:
+    """Negative control: Run 2 catches `try: import anyio except ImportError`."""
+    probe_dir = tmp_path / "cond_pkg_root"
+    await anyio.Path(probe_dir).mkdir()
+    await anyio.Path(probe_dir / "conditional_dep.py").write_text(
+        "try:\n    import anyio\nexcept ImportError:\n    anyio = None\n",
+        encoding="utf-8",
+    )
+
+    # Run 1 (no site-packages) hits `except ImportError` and reports nothing non-stdlib.
+    iso_rc, iso_report, iso_err = await _run_isolated_import_probe(probe_dir, "conditional_dep")
+    assert iso_rc == 0, iso_err
+    assert not _flagged_third_party_names(iso_report)
+
+    # Run 2 (dev site-packages appended under `-I -S`) resolves `anyio` and flags it.
+    dev_rc, dev_report, dev_err = await _run_isolated_import_probe(
+        probe_dir,
+        "conditional_dep",
+        *_dev_site_packages(),
+    )
+    assert dev_rc == 0, dev_err
+    assert "anyio" in _flagged_third_party_names(dev_report)
 
 
 @pytest.mark.anyio

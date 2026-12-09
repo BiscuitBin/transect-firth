@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +30,8 @@ _GIT_REPO_ENV_VARS: tuple[str, ...] = (
 
 _CONFLICTING_UV_ENV_VARS: tuple[str, ...] = (
     "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
     "UV_PROJECT",
     "UV_WORKING_DIR",
     "UV_NO_PROJECT",
@@ -38,6 +41,8 @@ _CONFLICTING_UV_ENV_VARS: tuple[str, ...] = (
     "UV_NO_SYNC",
     "UV_ISOLATED",
     "UV_SYSTEM_PYTHON",
+    "UV_NO_CONFIG",
+    "UV_CONFIG_FILE",
 )
 
 
@@ -340,6 +345,55 @@ def _diff_snapshots(before: WorktreeSnapshot, after: WorktreeSnapshot) -> list[s
     return changes
 
 
+_UV_VERSION_MIN_FIELDS = 2
+
+
+def _verify_uv_version(repo_root: Path) -> None:
+    """Verify the resolved `uv` binary matches `[tool.uv] required-version` when pinned.
+
+    Raises:
+        RuntimeError: If `pyproject.toml` pins an exact `uv` version and `uv --version` differs.
+    """
+    pyproject_path = repo_root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return
+    try:
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        msg = f"check: failed to read {pyproject_path}: {exc}"
+        raise RuntimeError(msg) from exc
+
+    tool = data.get("tool")
+    uv_cfg = tool.get("uv") if isinstance(tool, dict) else None
+    required = uv_cfg.get("required-version") if isinstance(uv_cfg, dict) else None
+    if not isinstance(required, str) or not required.startswith("=="):
+        return
+
+    expected = required.removeprefix("==").strip()
+    uv_bin = _require_executable("uv")
+    proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved uv executable, fixed --version arg, no shell
+        [uv_bin, "--version"],
+        cwd=repo_root,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"check: failed to run uv --version: {detail}"
+        raise RuntimeError(msg)
+
+    version_line = proc.stdout.decode("utf-8", errors="replace").strip()
+    parts = version_line.split()
+    actual = parts[1] if len(parts) >= _UV_VERSION_MIN_FIELDS else ""
+    if actual != expected:
+        msg = (
+            f"check: expected uv {expected} (from {pyproject_path}), "
+            f"found {actual or 'unknown'} ({version_line})"
+        )
+        raise RuntimeError(msg)
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run just gate recipes offline and fail if any step fails or mutates git.",
@@ -368,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         git_bin = _require_executable("git")
         just_bin = _require_executable(args.just)
         repo_root = _repo_root(git_bin, Path.cwd())
+        _verify_uv_version(repo_root)
     except RuntimeError as exc:
         sys.stderr.write(f"{exc}\n")
         return 2

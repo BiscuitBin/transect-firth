@@ -562,6 +562,10 @@ keys = (
     "UV_NO_SYNC",
     "UV_ISOLATED",
     "UV_SYSTEM_PYTHON",
+    "UV_NO_CONFIG",
+    "UV_CONFIG_FILE",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
     "UV_PYTHON",
     "UV_CACHE_DIR",
 )
@@ -585,6 +589,10 @@ Path({str(env_log)!r}).write_text(
             "UV_NO_SYNC": "1",
             "UV_ISOLATED": "1",
             "UV_SYSTEM_PYTHON": "1",
+            "UV_NO_CONFIG": "1",
+            "UV_CONFIG_FILE": str(tmp_path / "other-uv.toml"),
+            "PYTHONPATH": str(tmp_path / "evil-pypath"),
+            "PYTHONSTARTUP": str(tmp_path / "evil-startup.py"),
             "UV_PYTHON": "3.14",
             "UV_CACHE_DIR": str(tmp_path / "custom-cache"),
         },
@@ -600,6 +608,10 @@ Path({str(env_log)!r}).write_text(
         "UV_NO_SYNC=None",
         "UV_ISOLATED=None",
         "UV_SYSTEM_PYTHON=None",
+        "UV_NO_CONFIG=None",
+        "UV_CONFIG_FILE=None",
+        "PYTHONPATH=None",
+        "PYTHONSTARTUP=None",
         "UV_PYTHON=3.14",
         f"UV_CACHE_DIR={tmp_path / 'custom-cache'}",
     ]
@@ -750,3 +762,217 @@ async def test_fails_when_step_mutates_resolve_undo_records(tmp_path: Path) -> N
 
     assert result.returncode != 0
     assert "index" in result.stderr.lower()
+
+
+async def _create_offline_venv(repo: Path) -> tuple[Path, Path]:
+    """Create an offline `.venv` in `repo` and return `(venv_python, site_packages_dir)`.
+
+    Returns:
+        Tuple of `(venv_python, purelib_site_packages_dir)`.
+    """
+    uv_bin = shutil.which("uv")
+    assert uv_bin is not None, "uv executable not found on PATH"
+    venv_dir = repo / ".venv"
+    venv_proc = await anyio.run_process(
+        [
+            uv_bin,
+            "venv",
+            "--offline",
+            "--no-python-downloads",
+            "--quiet",
+            "--python",
+            sys.executable,
+            str(venv_dir),
+        ],
+        cwd=repo,
+        env=isolated_git_env(strip_virtual_env=True),
+        check=False,
+    )
+    assert venv_proc.returncode == 0, venv_proc.stderr.decode("utf-8", errors="replace")
+
+    venv_python = venv_dir / "bin" / "python"
+    site_proc = await anyio.run_process(
+        [str(venv_python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        cwd=repo,
+        check=False,
+    )
+    assert site_proc.returncode == 0, site_proc.stderr.decode("utf-8", errors="replace")
+    return (venv_python, Path(site_proc.stdout.decode("utf-8").strip()))
+
+
+async def test_check_recipe_blocks_pth_and_sitecustomize_before_baseline(tmp_path: Path) -> None:
+    """`just check` launches `scripts/check.py` with `-I -S -B`, so hooks cannot beat baseline."""
+    repo = await _init_repo(tmp_path / "repo")
+    await anyio.Path(repo / "scripts").mkdir(exist_ok=True)
+    for rel in (
+        "Justfile",
+        "pyproject.toml",
+        ".python-version",
+        "scripts/check.py",
+        "scripts/check_uv_version.sh",
+    ):
+        shutil.copy2(REPO_ROOT / rel, repo / rel)
+
+    venv_python, site_dir = await _create_offline_venv(repo)
+    pth_leak = repo / "leaked_by_pth.txt"
+    sitecustomize_leak = repo / "leaked_by_sitecustomize.txt"
+    startup_leak = repo / "leaked_by_startup.txt"
+
+    await anyio.Path(site_dir / "zz_evil_startup.pth").write_text(
+        f"import pathlib; pathlib.Path({str(pth_leak)!r}).write_text('pth', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    evil_pythonpath = tmp_path / "evil_pythonpath"
+    await anyio.Path(evil_pythonpath).mkdir()
+    await anyio.Path(evil_pythonpath / "sitecustomize.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(sitecustomize_leak)!r}).write_text('sitecustomize', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    evil_startup = tmp_path / "evil_startup.py"
+    await anyio.Path(evil_startup).write_text(
+        "from pathlib import Path\n"
+        f"Path({str(startup_leak)!r}).write_text('startup', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    hook_env = isolated_git_env(
+        {
+            "PYTHONPATH": str(evil_pythonpath),
+            "PYTHONSTARTUP": str(evil_startup),
+        },
+        strip_virtual_env=True,
+    )
+
+    # 1. Launching the guard itself with `-I -S -B` executes none of the startup hooks.
+    noop_just = _make_fake_just(tmp_path, "import sys; sys.exit(0)\n")
+    guard_proc = await anyio.run_process(
+        [
+            str(venv_python),
+            "-I",
+            "-S",
+            "-B",
+            str(repo / "scripts" / "check.py"),
+            "--just",
+            str(noop_just),
+            "noop",
+        ],
+        cwd=repo,
+        env=hook_env,
+        check=False,
+    )
+    assert guard_proc.returncode == 0, guard_proc.stderr.decode("utf-8", errors="replace")
+    assert not await anyio.Path(pth_leak).exists()
+    assert not await anyio.Path(sitecustomize_leak).exists()
+    assert not await anyio.Path(startup_leak).exists()
+
+    # 2. Running the real `just check` takes the baseline before any `.pth` runs, so when
+    # step 1 (`lock-check`) triggers `.venv/bin/python` -> `.pth`, the guard catches the leak!
+    # `sitecustomize.py` and `PYTHONSTARTUP` stay completely blocked.
+    check_proc = await anyio.run_process(
+        [_just_bin(), "check"],
+        cwd=repo,
+        env=hook_env,
+        check=False,
+    )
+    check_err = check_proc.stderr.decode("utf-8", errors="replace")
+    assert check_proc.returncode != 0
+    assert "added: leaked_by_pth.txt" in check_err
+    assert not await anyio.Path(sitecustomize_leak).exists()
+    assert not await anyio.Path(startup_leak).exists()
+
+    # 3. Positive control: without `-I -S`, the exact same `.pth` and `sitecustomize.py` fire.
+    await anyio.Path(pth_leak).unlink()
+    unprotected_proc = await anyio.run_process(
+        [str(venv_python), "-c", "pass"],
+        cwd=repo,
+        env=hook_env,
+        check=False,
+    )
+    unprotected_err = unprotected_proc.stderr.decode("utf-8", errors="replace")
+    assert unprotected_proc.returncode == 0, unprotected_err
+    assert await anyio.Path(pth_leak).exists()
+    assert await anyio.Path(sitecustomize_leak).exists()
+
+
+async def test_uv_version_pin_holds_under_uv_no_config_and_config_file(tmp_path: Path) -> None:
+    """`UV_NO_CONFIG=1` and `UV_CONFIG_FILE` cannot bypass the repository's `uv` version pin."""
+    fake_bin = tmp_path / "fake-bin"
+    await anyio.Path(fake_bin).mkdir()
+    fake_uv = fake_bin / "uv"
+    await anyio.Path(fake_uv).write_text(
+        '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then\n'
+        '  echo "uv 0.13.6 (test)"\n  exit 0\nfi\nexit 0\n',
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+
+    empty_config = tmp_path / "empty-uv.toml"
+    await anyio.Path(empty_config).write_text("", encoding="utf-8")
+
+    bypass_env = isolated_git_env(
+        {
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "UV_NO_CONFIG": "1",
+            "UV_CONFIG_FILE": str(empty_config),
+        },
+        strip_virtual_env=True,
+    )
+
+    sh_bin = shutil.which("sh")
+    assert sh_bin is not None, "sh executable not found on PATH"
+    helper_proc = await anyio.run_process(
+        [sh_bin, str(REPO_ROOT / "scripts" / "check_uv_version.sh")],
+        cwd=REPO_ROOT,
+        env=bypass_env,
+        check=False,
+    )
+    helper_err = helper_proc.stderr.decode("utf-8", errors="replace")
+    assert helper_proc.returncode != 0
+    assert "0.13.13" in helper_err
+    assert "0.13.6" in helper_err
+
+    repo = await _init_repo(tmp_path / "repo")
+    await anyio.Path(repo / "scripts").mkdir(exist_ok=True)
+    for rel in (
+        "Justfile",
+        "pyproject.toml",
+        "scripts/check.py",
+        "scripts/check_uv_version.sh",
+        "scripts/initialize.sh",
+    ):
+        shutil.copy2(REPO_ROOT / rel, repo / rel)
+
+    init_proc = await anyio.run_process(
+        [sh_bin, str(repo / "scripts" / "initialize.sh")],
+        cwd=repo,
+        env=bypass_env,
+        check=False,
+    )
+    init_err = init_proc.stderr.decode("utf-8", errors="replace")
+    assert init_proc.returncode != 0
+    assert "0.13.13" in init_err
+    assert "0.13.6" in init_err
+
+    just_check_proc = await anyio.run_process(
+        [_just_bin(), "check"],
+        cwd=repo,
+        env=bypass_env,
+        check=False,
+    )
+    just_check_err = just_check_proc.stderr.decode("utf-8", errors="replace")
+    assert just_check_proc.returncode != 0
+    assert "0.13.13" in just_check_err
+    assert "0.13.6" in just_check_err
+
+    noop_just = _make_fake_just(tmp_path, "import sys; sys.exit(0)\n")
+    direct_proc = await anyio.run_process(
+        [sys.executable, "-I", "-S", "-B", str(CHECK_SCRIPT), "--just", str(noop_just), "noop"],
+        cwd=repo,
+        env=bypass_env,
+        check=False,
+    )
+    direct_err = direct_proc.stderr.decode("utf-8", errors="replace")
+    assert direct_proc.returncode != 0
+    assert "0.13.13" in direct_err
+    assert "0.13.6" in direct_err

@@ -14,6 +14,8 @@ unexport UV_NO_GROUP
 unexport UV_NO_SYNC
 unexport UV_ISOLATED
 unexport UV_SYSTEM_PYTHON
+unexport UV_NO_CONFIG
+unexport UV_CONFIG_FILE
 export UV_PROJECT_ENVIRONMENT := justfile_directory() / ".venv"
 
 # uv manages Python and the per-worktree .venv; uv.lock is the pin and
@@ -64,10 +66,16 @@ py-test *args:
     uv run --frozen pytest ${1+"$@"}
 
 # Run every check offline, stopping at the first failure or worktree change.
-# `--no-sync` avoids syncing or rebuilding the editable install before `scripts/check.py`
-# takes its baseline worktree snapshot; guarded recipes run `uv run --frozen` afterwards.
+# Verify uv's version directly, then invoke the worktree's `.venv/bin/python` directly with
+# `-I -S -B` and cleared `PYTHONPATH`/`PYTHONSTARTUP` (bypassing `uv run`'s pre-launch
+# interpreter probe, which runs site/.pth hooks) so no sync, editable build, `.pth` hook, or
+# `sitecustomize` can run before `scripts/check.py` takes its baseline snapshot. Each guarded
+# recipe runs its tools through `uv run --frozen`.
 check:
-    UV_OFFLINE=1 uv run --frozen --no-sync python scripts/check.py --just "{{just_executable()}}" \
+    sh scripts/check_uv_version.sh
+    test -x "{{UV_PROJECT_ENVIRONMENT}}/bin/python" || { printf '%s\n' 'check: .venv is not initialized; run just initialize first' >&2; exit 2; }
+    env -u PYTHONPATH -u PYTHONSTARTUP UV_OFFLINE=1 "{{UV_PROJECT_ENVIRONMENT}}/bin/python" \
+        -I -S -B scripts/check.py --just "{{just_executable()}}" \
         lock-check \
         py-lint \
         py-typecheck \
