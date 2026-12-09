@@ -24,11 +24,16 @@ _LAUNCHER_IDS = itertools.count(1)
 
 
 def _just_bin() -> str:
-    """Resolve `just` on PATH or in `~/.local/bin`.
+    """Resolve `just` from `JUST_EXECUTABLE`, PATH, or `~/.local/bin`.
 
     Returns:
         Absolute path to `just`.
     """
+    explicit = os.environ.get("JUST_EXECUTABLE")
+    if explicit:
+        resolved_explicit = shutil.which(explicit)
+        if resolved_explicit is not None:
+            return resolved_explicit
     search_path = os.pathsep.join(
         part for part in (os.environ.get("PATH", ""), str(Path.home() / ".local" / "bin")) if part
     )
@@ -508,3 +513,150 @@ Path({str(env_log)!r}).write_text(
     )
     assert just_py.returncode == 0, just_py.stderr.decode("utf-8", errors="replace")
     assert not await anyio.Path(override_venv).exists()
+
+
+async def test_ignores_inherited_git_repo_env_vars(tmp_path: Path) -> None:
+    """Inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` cannot redirect snapshots."""
+    repo = await _init_repo(tmp_path / "repo")
+    other = await _init_repo(tmp_path / "other")
+    poison_git_env = {
+        "GIT_DIR": str(other / ".git"),
+        "GIT_WORK_TREE": str(other),
+        "GIT_INDEX_FILE": str(other / ".git" / "index"),
+    }
+
+    noop_just = _make_fake_just(tmp_path, "import sys; sys.exit(0)\n")
+    ok_result = await _run_check(repo, noop_just, "noop", extra_env=poison_git_env)
+    assert ok_result.returncode == 0, ok_result.stderr
+
+    dirty_just = _make_fake_just(
+        tmp_path,
+        """
+from pathlib import Path
+Path("tracked.txt").write_text("mutated-under-poison-git\\n", encoding="utf-8")
+""",
+    )
+    bad_result = await _run_check(repo, dirty_just, "dirty", extra_env=poison_git_env)
+    assert bad_result.returncode != 0
+    assert "tracked.txt" in bad_result.stderr
+
+
+async def test_strips_conflicting_uv_env_vars_while_preserving_python_and_cache(
+    tmp_path: Path,
+) -> None:
+    """Conflicting `UV_*` overrides are cleared while `UV_PYTHON` and `UV_CACHE_DIR` pass."""
+    repo = await _init_repo(tmp_path / "repo")
+    env_log = tmp_path / "uv_env.log"
+    fake_just = _make_fake_just(
+        tmp_path,
+        f"""
+import os
+from pathlib import Path
+keys = (
+    "UV_PROJECT",
+    "UV_WORKING_DIR",
+    "UV_NO_PROJECT",
+    "UV_NO_DEV",
+    "UV_NO_DEFAULT_GROUPS",
+    "UV_NO_GROUP",
+    "UV_NO_SYNC",
+    "UV_ISOLATED",
+    "UV_SYSTEM_PYTHON",
+    "UV_PYTHON",
+    "UV_CACHE_DIR",
+)
+Path({str(env_log)!r}).write_text(
+    "\\n".join(f"{{k}}={{os.environ.get(k)}}" for k in keys),
+    encoding="utf-8",
+)
+""",
+    )
+    result = await _run_check(
+        repo,
+        fake_just,
+        "uv-env",
+        extra_env={
+            "UV_PROJECT": str(tmp_path / "other-project"),
+            "UV_WORKING_DIR": str(tmp_path / "other-dir"),
+            "UV_NO_PROJECT": "1",
+            "UV_NO_DEV": "1",
+            "UV_NO_DEFAULT_GROUPS": "1",
+            "UV_NO_GROUP": "dev",
+            "UV_NO_SYNC": "1",
+            "UV_ISOLATED": "1",
+            "UV_SYSTEM_PYTHON": "1",
+            "UV_PYTHON": "3.14",
+            "UV_CACHE_DIR": str(tmp_path / "custom-cache"),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert env_log.read_text(encoding="utf-8").splitlines() == [
+        "UV_PROJECT=None",
+        "UV_WORKING_DIR=None",
+        "UV_NO_PROJECT=None",
+        "UV_NO_DEV=None",
+        "UV_NO_DEFAULT_GROUPS=None",
+        "UV_NO_GROUP=None",
+        "UV_NO_SYNC=None",
+        "UV_ISOLATED=None",
+        "UV_SYSTEM_PYTHON=None",
+        "UV_PYTHON=3.14",
+        f"UV_CACHE_DIR={tmp_path / 'custom-cache'}",
+    ]
+
+
+async def test_detects_mutation_inside_preexisting_nested_git_repo(tmp_path: Path) -> None:
+    """Mutating a file inside a pre-existing untracked nested git repository is detected."""
+    repo = await _init_repo(tmp_path / "repo")
+    nested = await _init_repo(repo / "nested")
+
+    noop_just = _make_fake_just(tmp_path, "import sys; sys.exit(0)\n")
+    ok_result = await _run_check(repo, noop_just, "noop")
+    assert ok_result.returncode == 0, ok_result.stderr
+
+    dirty_just = _make_fake_just(
+        tmp_path,
+        f"""
+from pathlib import Path
+Path({str(nested / "tracked.txt")!r}).write_text("nested-mutation\\n", encoding="utf-8")
+""",
+    )
+    bad_result = await _run_check(repo, dirty_just, "mutate-nested")
+    assert bad_result.returncode != 0
+    assert "nested/tracked.txt" in bad_result.stderr
+
+
+async def test_resolves_relative_just_path_from_subdirectory(tmp_path: Path) -> None:
+    """A relative `--just` path is resolved against caller cwd before switching to repo root."""
+    repo = await _init_repo(tmp_path / "repo")
+    subdir = repo / "sub"
+    await anyio.Path(subdir / "bin").mkdir(parents=True, exist_ok=True)
+    launcher = _make_fake_just(subdir / "bin", "import sys; sys.exit(0)\n")
+
+    proc = await anyio.run_process(
+        [sys.executable, str(CHECK_SCRIPT), "--just", f"./bin/{launcher.name}", "noop"],
+        cwd=subdir,
+        env=isolated_git_env(),
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+
+
+async def test_handles_unborn_detached_and_branch_switch_head(tmp_path: Path) -> None:
+    """Unborn and detached HEAD work cleanly; switching branches at the same commit fails."""
+    unborn = tmp_path / "unborn"
+    await anyio.Path(unborn).mkdir()
+    await run_git(unborn, "init")
+    noop_just = _make_fake_just(tmp_path, "import sys; sys.exit(0)\n")
+    unborn_result = await _run_check(unborn, noop_just, "noop")
+    assert unborn_result.returncode == 0, unborn_result.stderr
+
+    repo = await _init_repo(tmp_path / "repo")
+    switch_just = _make_shell_just(tmp_path, f"{shlex.quote(git_bin())} checkout -q -b side")
+    switch_result = await _run_check(repo, switch_just, "switch-branch")
+    assert switch_result.returncode != 0
+    assert "HEAD" in switch_result.stderr
+
+    await run_git(repo, "checkout", "--detach", "HEAD")
+    detached_result = await _run_check(repo, noop_just, "noop")
+    assert detached_result.returncode == 0, detached_result.stderr

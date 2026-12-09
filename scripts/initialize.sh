@@ -4,10 +4,17 @@ set -eu
 project_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$project_root"
 
+# Clear repo-redirecting git variables so hooks or outer shells cannot point git elsewhere.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE GIT_REPLACE_REF_BASE \
+    GIT_NAMESPACE GIT_PREFIX GIT_SUPER_PREFIX
+
 git rev-parse --is-inside-work-tree >/dev/null
 
 # Sync this worktree's own .venv to uv.lock without rewriting the lockfile.
-unset VIRTUAL_ENV
+# Preserve UV_PYTHON, UV_CACHE_DIR, and UV_PYTHON_INSTALL_DIR.
+unset VIRTUAL_ENV UV_PROJECT UV_WORKING_DIR UV_NO_PROJECT UV_NO_DEV \
+    UV_NO_DEFAULT_GROUPS UV_NO_GROUP UV_NO_SYNC UV_ISOLATED UV_SYSTEM_PYTHON
 UV_PROJECT_ENVIRONMENT="$project_root/.venv"
 export UV_PROJECT_ENVIRONMENT
 uv sync --locked

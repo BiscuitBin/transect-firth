@@ -1,8 +1,19 @@
 set positional-arguments := true
 set shell := ["sh", "-eu", "-c"]
 
-# Do not let an activated virtualenv or environment override from another worktree leak into uv.
+# Do not let an activated virtualenv or uv override from another worktree leak into this one.
+# Keep UV_PYTHON, UV_CACHE_DIR, and UV_PYTHON_INSTALL_DIR so CI and contributors can select
+# the interpreter (e.g. UV_PYTHON=3.14) and cache directory.
 unexport VIRTUAL_ENV
+unexport UV_PROJECT
+unexport UV_WORKING_DIR
+unexport UV_NO_PROJECT
+unexport UV_NO_DEV
+unexport UV_NO_DEFAULT_GROUPS
+unexport UV_NO_GROUP
+unexport UV_NO_SYNC
+unexport UV_ISOLATED
+unexport UV_SYSTEM_PYTHON
 export UV_PROJECT_ENVIRONMENT := justfile_directory() / ".venv"
 
 # uv manages Python and the per-worktree .venv; uv.lock is the pin and

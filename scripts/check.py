@@ -13,6 +13,33 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+_GIT_REPO_ENV_VARS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+)
+
+_CONFLICTING_UV_ENV_VARS: tuple[str, ...] = (
+    "VIRTUAL_ENV",
+    "UV_PROJECT",
+    "UV_WORKING_DIR",
+    "UV_NO_PROJECT",
+    "UV_NO_DEV",
+    "UV_NO_DEFAULT_GROUPS",
+    "UV_NO_GROUP",
+    "UV_NO_SYNC",
+    "UV_ISOLATED",
+    "UV_SYSTEM_PYTHON",
+)
+
 
 @dataclass(frozen=True)
 class WorktreeSnapshot:
@@ -57,7 +84,7 @@ def _extract_index_flags(debug_stdout: bytes) -> tuple[tuple[bytes, bytes], ...]
 
 
 def _require_executable(name: str) -> str:
-    """Resolve an executable path on PATH.
+    """Resolve an executable path to an absolute path.
 
     Returns:
         Absolute path to the requested executable.
@@ -69,7 +96,34 @@ def _require_executable(name: str) -> str:
     if resolved is None:
         msg = f"check: executable not found: {name}"
         raise RuntimeError(msg)
-    return resolved
+    return str(Path(resolved).absolute())
+
+
+def _git_env() -> dict[str, str]:
+    """Build an environment stripped of repo- and index-redirecting `GIT_*` overrides.
+
+    Returns:
+        Copy of `os.environ` safe for inspecting the current worktree with Git.
+    """
+    env = os.environ.copy()
+    for var in _GIT_REPO_ENV_VARS:
+        env.pop(var, None)
+    return env
+
+
+def _step_env(repo_root: Path, just_bin: str) -> dict[str, str]:
+    """Build the isolated offline environment for running each `just` check recipe.
+
+    Returns:
+        Environment dict pinned to `repo_root/.venv` and `UV_OFFLINE=1`.
+    """
+    env = _git_env()
+    for var in _CONFLICTING_UV_ENV_VARS:
+        env.pop(var, None)
+    env["UV_PROJECT_ENVIRONMENT"] = str(repo_root / ".venv")
+    env["UV_OFFLINE"] = "1"
+    env["JUST_EXECUTABLE"] = just_bin
+    return env
 
 
 def _run_git(git_bin: str, cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -81,6 +135,7 @@ def _run_git(git_bin: str, cwd: Path, *args: str) -> subprocess.CompletedProcess
     return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved git executable, fixed args, no shell
         [git_bin, *args],
         cwd=cwd,
+        env=_git_env(),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
@@ -125,6 +180,22 @@ def _snapshot_head(git_bin: str, repo_root: Path) -> tuple[str, str]:
     return (commit_oid, ref_name)
 
 
+def _fingerprint_regular_file(path: Path, mode: int) -> tuple[str, ...]:
+    """Compute a content hash fingerprint for a regular file.
+
+    Returns:
+        Tuple encoding regular-file permissions and SHA-256 digest, or missing/unreadable state.
+    """
+    try:
+        with path.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+    except FileNotFoundError:
+        return ("missing",)
+    except OSError as exc:
+        return ("unreadable", f"{stat.S_IMODE(mode):o}", type(exc).__name__)
+    return ("file", f"{stat.S_IMODE(mode):o}", digest)
+
+
 def _fingerprint_path(path: Path) -> tuple[str, ...]:
     """Compute a content- and metadata-sensitive fingerprint for one worktree path.
 
@@ -135,17 +206,46 @@ def _fingerprint_path(path: Path) -> tuple[str, ...]:
         st = os.lstat(path)
     except FileNotFoundError, NotADirectoryError:
         return ("missing",)
+    except OSError as exc:
+        return ("unreadable", type(exc).__name__)
 
     mode = st.st_mode
+    result: tuple[str, ...]
     if stat.S_ISLNK(mode):
-        return ("symlink", str(path.readlink()))
-    if stat.S_ISDIR(mode):
-        return ("dir",)
-    if stat.S_ISREG(mode):
-        with path.open("rb") as fh:
-            digest = hashlib.file_digest(fh, "sha256").hexdigest()
-        return ("file", f"{stat.S_IMODE(mode):o}", digest)
-    return ("other", f"{mode:o}")
+        try:
+            result = ("symlink", str(path.readlink()))
+        except OSError as exc:
+            result = ("unreadable-symlink", type(exc).__name__)
+    elif stat.S_ISDIR(mode):
+        result = ("dir", f"{stat.S_IMODE(mode):o}")
+    elif stat.S_ISREG(mode):
+        result = _fingerprint_regular_file(path, mode)
+    else:
+        result = ("other", f"{mode:o}")
+    return result
+
+
+def _record_entry(
+    repo_root: Path,
+    rel: str,
+    files: dict[str, tuple[str, ...]],
+) -> None:
+    """Fingerprint `rel` and recursively descend into nested directory entries."""
+    normalized = rel.rstrip("/")
+    full = repo_root / normalized
+    fingerprint = _fingerprint_path(full)
+    files[normalized] = fingerprint
+    if fingerprint[0] != "dir":
+        return
+
+    for dirpath, dirnames, filenames in os.walk(full, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        current = Path(dirpath)
+        for child_name in [*dirnames, *filenames]:
+            child = current / child_name
+            child_rel = child.relative_to(repo_root).as_posix()
+            files[child_rel] = _fingerprint_path(child)
 
 
 def _snapshot_worktree(git_bin: str, repo_root: Path) -> WorktreeSnapshot:
@@ -196,7 +296,9 @@ def _snapshot_worktree(git_bin: str, repo_root: Path) -> WorktreeSnapshot:
         raise RuntimeError(msg)
 
     rel_paths = sorted({os.fsdecode(entry) for entry in files_proc.stdout.split(b"\x00") if entry})
-    files = {rel: _fingerprint_path(repo_root / rel) for rel in rel_paths}
+    files: dict[str, tuple[str, ...]] = {}
+    for rel in rel_paths:
+        _record_entry(repo_root, rel, files)
     index = (
         index_proc.stdout,
         verbose_proc.stdout,
@@ -265,10 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.write(f"Python {platform.python_version()}\n")
     sys.stdout.flush()
 
-    env = os.environ.copy()
-    env.pop("VIRTUAL_ENV", None)
-    env["UV_PROJECT_ENVIRONMENT"] = str(repo_root / ".venv")
-    env["UV_OFFLINE"] = "1"
+    env = _step_env(repo_root, just_bin)
 
     try:
         baseline = _snapshot_worktree(git_bin, repo_root)
