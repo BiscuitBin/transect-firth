@@ -36,5 +36,8 @@ trap 'rm -rf "$warm_dir"' EXIT
         || uv build --no-create-gitignore --out-dir "$warm_dir/dist" >/dev/null
 )
 
+# Install the worktree-safe commit hook and prepare hook caches for offline checks.
+uv run --frozen python scripts/install_hooks.py
+
 printf '\n%s\n' 'Ready. Next: just check.'
 printf '%s\n' 'Nothing has been formatted, staged, committed, tagged, or pushed.'

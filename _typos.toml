@@ -1,0 +1,9 @@
+[files]
+extend-exclude = [".venv/", "ai_tmp/", "build/", "dist/", "uv.lock"]
+
+[default.extend-identifiers]
+# Ruff's flake8-copyright prefix and rule code, referenced in ruff.toml, tickets, and tests.
+CPY = "CPY"
+CPY001 = "CPY001"
+# Standard-library `os.spawnve`, listed in ticket 02's banned-API table.
+spawnve = "spawnve"

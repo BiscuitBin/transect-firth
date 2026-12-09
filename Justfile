@@ -44,14 +44,28 @@ lock-check:
     uv lock --check --offline
     uv run --frozen --offline python scripts/check_lockfile.py
 
+# Install the shared pre-commit hook and warm hook caches for offline checks.
+install-hooks:
+    uv run --frozen python scripts/install_hooks.py
+
 # ----------------------------------------------------------------- format ---
 
-# Apply automatic Python lint fixes and formatting.
+# Apply automatic Python lint fixes and formatting (also run by fix).
 format:
     uv run --frozen ruff check --fix-only .
     uv run --frozen ruff format .
 
+# Apply all automatic repairs (Python, TOML, whitespace, line endings, and Markdown).
+fix: format
+    uv run --frozen taplo format
+    -uv run --frozen prek run --all-files --config .pre-commit-fix.yaml
+    uv run --frozen prek run --all-files --config .pre-commit-fix.yaml
+
 # ------------------------------------------------------------------ check ---
+
+# Scan tracked, staged, and non-ignored untracked files for secrets with redacted output.
+secret-scan:
+    uv run --frozen python scripts/secret_scan.py
 
 # Run ruff lint, format checks, suppression bans, and positive controls without modifying files.
 py-lint:
@@ -63,6 +77,15 @@ py-lint:
 py-typecheck:
     uv run --frozen mypy
     uv run --frozen python scripts/check_py_typecheck.py
+
+# Check TOML formatting and lint rules offline without honoring document schemas.
+toml-check:
+    uv run --frozen python scripts/check_toml.py
+
+# Run all pre-commit hooks across the repository without modifying files.
+lint:
+    uv run --frozen python scripts/install_hooks.py --verify-lychee
+    uv run --frozen prek run --all-files
 
 # Run the test suite.
 py-test *args:
@@ -79,7 +102,9 @@ check:
     test -x "{{UV_PROJECT_ENVIRONMENT}}/bin/python" || { printf '%s\n' 'check: .venv is not initialized; run just initialize first' >&2; exit 2; }
     env -u PYTHONPATH -u PYTHONSTARTUP UV_OFFLINE=1 "{{UV_PROJECT_ENVIRONMENT}}/bin/python" \
         -I -S -B scripts/check.py --just "{{just_executable()}}" \
+        secret-scan \
         lock-check \
         py-lint \
         py-typecheck \
+        lint \
         py-test

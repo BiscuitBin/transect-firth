@@ -1,0 +1,11 @@
+{
+  "config": {
+    "default": true,
+    "MD013": false,                              // Prose is not wrapped to a column width.
+    "MD024": { "siblings_only": true },          // Repeated subheadings under different parents.
+    "MD025": { "front_matter_title": "" },       // Frontmatter title plus a level-one body heading.
+    "MD033": { "allowed_elements": ["br", "important"] }, // AGENTS.md may use <important if> blocks.
+    "MD041": false                               // The first line need not be a level-one heading.
+  },
+  "ignores": [".venv", "ai_tmp", "dist", "build"]
+}
