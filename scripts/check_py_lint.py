@@ -212,7 +212,7 @@ def check_forbidden_suppressions(paths: Iterable[Path], repo_root: Path) -> list
     return errors
 
 
-def _iter_config_selectors(config_data: dict[str, object]) -> list[tuple[str, str]]:
+def iter_config_selectors(config_data: dict[str, object]) -> list[tuple[str, str]]:
     """Collect `(location, selector)` pairs from ignore and per-file-ignores tables.
 
     Returns:
@@ -248,19 +248,17 @@ def _walk_repo_files(repo_root: Path) -> list[Path]:
     """Walk `repo_root` skipping VCS, virtualenv, cache, and build directories.
 
     Returns:
-        Sorted list of discovered regular files.
+        Sorted list of discovered files (including file symlinks; directory symlinks are skipped).
     """
     found: list[Path] = []
     stack = [repo_root]
     while stack:
         current = stack.pop()
         for child in sorted(current.iterdir()):
-            if child.is_symlink():
-                continue
             if child.is_dir():
-                if child.name not in PRUNED_DIRS:
+                if not child.is_symlink() and child.name not in PRUNED_DIRS:
                     stack.append(child)
-            elif child.is_file():
+            elif child.is_file() or child.is_symlink():
                 found.append(child)
     return sorted(found)
 
@@ -273,38 +271,34 @@ def check_ruff_configs(repo_root: Path) -> list[str]:
     """
     errors: list[str] = []
     resolved_root = repo_root.resolve()
-    expected_configs = {
-        (resolved_root / "ruff.toml").resolve(),
-        (resolved_root / "scripts" / "ruff.toml").resolve(),
-    }
+    expected_rels = {"ruff.toml", "scripts/ruff.toml"}
 
-    found_ruff_configs: set[Path] = set()
+    found_rels: dict[str, Path] = {}
     for path in _walk_repo_files(resolved_root):
+        rel = path.relative_to(resolved_root).as_posix()
         if path.name in {"ruff.toml", ".ruff.toml"}:
-            found_ruff_configs.add(path.resolve())
+            found_rels[rel] = path
         elif path.name == "pyproject.toml":
             try:
                 pyproject_data = tomllib.loads(path.read_text(encoding="utf-8"))
             except (OSError, tomllib.TOMLDecodeError) as exc:
-                errors.append(f"py-lint: failed to parse {path}: {exc}")
+                errors.append(f"py-lint: failed to parse {rel}: {exc}")
                 continue
             tool = pyproject_data.get("tool")
             if isinstance(tool, dict) and "ruff" in tool:
-                rel = path.resolve().relative_to(resolved_root).as_posix()
                 errors.append(f"py-lint: forbidden [tool.ruff] table in {rel}")
 
-    extra_configs = sorted(found_ruff_configs - expected_configs)
-    for extra in extra_configs:
-        rel = extra.relative_to(resolved_root).as_posix()
-        errors.append(f"py-lint: unexpected ruff configuration file {rel}")
+    errors.extend(
+        f"py-lint: unexpected ruff configuration file {extra}"
+        for extra in sorted(set(found_rels) - expected_rels)
+    )
+    errors.extend(
+        f"py-lint: missing expected ruff configuration file {missing}"
+        for missing in sorted(expected_rels - set(found_rels))
+    )
 
-    missing_configs = sorted(expected_configs - found_ruff_configs)
-    for missing in missing_configs:
-        rel = missing.relative_to(resolved_root).as_posix()
-        errors.append(f"py-lint: missing expected ruff configuration file {rel}")
-
-    for cfg_path in sorted(found_ruff_configs & expected_configs):
-        rel = cfg_path.relative_to(resolved_root).as_posix()
+    for rel in sorted(set(found_rels) & expected_rels):
+        cfg_path = found_rels[rel]
         try:
             data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
         except (OSError, tomllib.TOMLDecodeError) as exc:
@@ -312,7 +306,7 @@ def check_ruff_configs(repo_root: Path) -> list[str]:
             continue
         errors.extend(
             f"py-lint: {rel} silences protected rule via {location}: {selector!r}"
-            for location, selector in _iter_config_selectors(data)
+            for location, selector in iter_config_selectors(data)
             if is_protected_selector(selector)
         )
 
