@@ -1,7 +1,8 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Scan tracked, staged, and non-ignored untracked files for secrets before other checks run."""
+"""Scan tracked, staged, index, and non-ignored untracked files for secrets before checks run."""
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -12,6 +13,8 @@ from pathlib import Path
 BATCH_SIZE = 200
 SECRET_HOOK_IDS = ("gitleaks", "detect-private-key")
 _REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+_SHA256_HEX_LEN = 64
+_STAGE_META_MIN_FIELDS = 3
 
 _GIT_REPO_ENV_VARS: tuple[str, ...] = (
     "GIT_DIR",
@@ -33,6 +36,7 @@ _CONFLICTING_ENV_VARS: tuple[str, ...] = (
     "PYTHONSTARTUP",
     "GITLEAKS_CONFIG",
     "GITLEAKS_CONFIG_TOML",
+    "TRANSECT_FIRTH_HOOK_SCOPE",
     "UV_PROJECT",
     "UV_WORKING_DIR",
     "UV_NO_PROJECT",
@@ -174,62 +178,78 @@ def _list_candidate_files(git_bin: str, repo_root: Path) -> list[str]:
     return candidates
 
 
-def _list_differing_staged_blobs(git_bin: str, repo_root: Path) -> list[tuple[str, str]]:
-    """Find staged regular-file blobs that differ from or are absent in the working tree.
+def _git_blob_oid(path: Path, *, use_sha256: bool) -> str | None:
+    """Compute the exact Git blob object ID of an on-disk regular file.
 
     Returns:
-        Sorted list of `(relative_path, blob_oid)` pairs for differing staged entries.
+        Hex Git blob OID string, or `None` if `path` is missing, a symlink, or unreadable.
+    """
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    header = f"blob {len(data)}\0".encode("ascii")
+    digest = hashlib.sha256() if use_sha256 else hashlib.sha1(usedforsecurity=False)
+    digest.update(header)
+    digest.update(data)
+    return digest.hexdigest()
+
+
+def _list_differing_index_blobs(
+    git_bin: str,
+    repo_root: Path,
+    worktree_files: set[str],
+) -> list[tuple[str, str, str]]:
+    """Enumerate all regular-file index blobs whose bytes differ from the scanned worktree files.
+
+    Enumerates `git ls-files -z --stage` directly rather than `git diff` so entries marked
+    `assume-unchanged` or `skip-worktree` and merge-conflict stages are never skipped.
+
+    Returns:
+        Sorted list of `(relative_path, stage, blob_oid)` triples needing index-blob scanning.
 
     Raises:
         RuntimeError: If Git index inspection fails.
     """
-    diff_proc = _run_git(
-        git_bin,
-        repo_root,
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-ext-diff",
-        "--no-textconv",
-    )
-    if diff_proc.returncode != 0:
-        detail = diff_proc.stderr.decode("utf-8", errors="replace").strip()
-        msg = f"secret-scan: failed to diff index against worktree: {detail}"
-        raise RuntimeError(msg)
-
-    dirty_paths = {os.fsdecode(entry) for entry in diff_proc.stdout.split(b"\x00") if entry}
-    if not dirty_paths:
-        return []
-
     stage_proc = _run_git(git_bin, repo_root, "ls-files", "-z", "--stage")
     if stage_proc.returncode != 0:
         detail = stage_proc.stderr.decode("utf-8", errors="replace").strip()
         msg = f"secret-scan: failed to inspect git index: {detail}"
         raise RuntimeError(msg)
 
-    blobs: dict[str, str] = {}
+    blobs: list[tuple[str, str, str]] = []
     for entry in stage_proc.stdout.split(b"\x00"):
         if not entry:
             continue
         meta_bytes, sep, path_bytes = entry.partition(b"\t")
         if not sep:
             continue
-        rel_path = os.fsdecode(path_bytes)
-        if rel_path not in dirty_paths:
-            continue
         parts = meta_bytes.decode("ascii", errors="replace").split()
-        if len(parts) >= 2 and parts[0] in _REGULAR_FILE_MODES:  # ruff: ignore[magic-value-comparison]  mode and object id fields in git ls-files --stage
-            blobs[rel_path] = parts[1]
-    return sorted(blobs.items())
+        if len(parts) < _STAGE_META_MIN_FIELDS or parts[0] not in _REGULAR_FILE_MODES:
+            continue
+        oid, stage = parts[1], parts[2]
+        rel_path = os.fsdecode(path_bytes)
+        if stage == "0" and rel_path in worktree_files:
+            disk_oid = _git_blob_oid(
+                repo_root / rel_path,
+                use_sha256=(len(oid) == _SHA256_HEX_LEN),
+            )
+            if disk_oid == oid:
+                continue
+        blobs.append((rel_path, stage, oid))
+    return sorted(blobs)
 
 
 def _run_hooks_over_files(
     prek_bin: str,
+    config_path: Path,
     cwd: Path,
     env: dict[str, str],
     files: list[str],
 ) -> int:
-    """Run all secret-scanning `prek` hooks over `files` in bounded batches.
+    """Run all secret-scanning `prek` hooks in explicit single-config mode over `files`.
 
     Returns:
         Zero if all hooks pass, or the first non-zero hook exit code.
@@ -240,8 +260,8 @@ def _run_hooks_over_files(
                 f"./{path}" if path.startswith("-") else path
                 for path in files[start : start + BATCH_SIZE]
             ]
-            proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved prek executable, file batch args, no shell
-                [prek_bin, "run", hook_id, "--files", *batch],
+            proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved prek executable, explicit config and file batch, no shell
+                [prek_bin, "run", "--config", str(config_path), hook_id, "--files", *batch],
                 cwd=cwd,
                 env=env,
                 stdin=subprocess.DEVNULL,
@@ -252,17 +272,21 @@ def _run_hooks_over_files(
     return 0
 
 
-def _scan_staged_blobs(
+def _scan_index_blobs(
     git_bin: str,
     prek_bin: str,
     repo_root: Path,
     env: dict[str, str],
-    staged_blobs: list[tuple[str, str]],
+    index_blobs: list[tuple[str, str, str]],
 ) -> int:
-    """Materialize differing staged blobs outside the repo and scan them with the repo's hooks.
+    """Materialize differing index blobs outside the repo and scan them with an external policy.
+
+    The root `.pre-commit-config.yaml` policy is copied outside `tmp_repo` so staged blobs
+    (including a modified root or nested `.pre-commit-config.yaml`) can never overwrite or
+    shadow the scanning policy.
 
     Returns:
-        Zero if all staged blobs pass, or a non-zero exit code on detection or error.
+        Zero if all index blobs pass, or a non-zero exit code on detection or error.
 
     Raises:
         RuntimeError: If staging setup or `git cat-file` fails.
@@ -273,54 +297,85 @@ def _scan_staged_blobs(
         raise RuntimeError(msg)
 
     with tempfile.TemporaryDirectory(prefix="transect-firth-staged-scan-") as tmp_dir:
-        tmp_repo = Path(tmp_dir)
+        tmp_root = Path(tmp_dir)
+        policy_copy = tmp_root / "policy.yaml"
+        policy_copy.write_bytes(config_src.read_bytes())
+
+        tmp_repo = tmp_root / "repo"
+        tmp_repo.mkdir()
         init_proc = _run_git(git_bin, tmp_repo, "init", "--quiet")
         if init_proc.returncode != 0:
             detail = init_proc.stderr.decode("utf-8", errors="replace").strip()
             msg = f"secret-scan: failed to initialize staged-blob scan dir: {detail}"
             raise RuntimeError(msg)
-        (tmp_repo / ".pre-commit-config.yaml").write_bytes(config_src.read_bytes())
 
         materialized: list[str] = []
-        for rel_path, oid in staged_blobs:
+        for rel_path, stage, oid in index_blobs:
             cat_proc = _run_git(git_bin, repo_root, "cat-file", "blob", oid)
             if cat_proc.returncode != 0:
                 detail = cat_proc.stderr.decode("utf-8", errors="replace").strip()
-                msg = f"secret-scan: failed to read staged blob {rel_path}: {detail}"
+                msg = (
+                    f"secret-scan: failed to read index blob {rel_path} (stage {stage}): {detail}"
+                )
                 raise RuntimeError(msg)
-            dest = tmp_repo / rel_path
+            target_rel = rel_path if stage == "0" else f"__git_stage_{stage}__/{rel_path}"
+            dest = tmp_repo / target_rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(cat_proc.stdout)
-            materialized.append(rel_path)
+            materialized.append(target_rel)
 
-        return _run_hooks_over_files(prek_bin, tmp_repo, env, materialized)
+        return _run_hooks_over_files(prek_bin, policy_copy, tmp_repo, env, materialized)
+
+
+def _prepare_scan_inputs() -> tuple[
+    str,
+    str,
+    Path,
+    Path,
+    list[str],
+    list[tuple[str, str, str]],
+]:
+    """Resolve tools, root config, worktree candidates, and differing index blobs.
+
+    Returns:
+        Tuple of `(git_bin, prek_bin, repo_root, config_path, worktree_files, index_blobs)`.
+
+    Raises:
+        RuntimeError: If tools, worktree, root config, or Git index inspection fail.
+    """
+    git_bin = _require_executable("git")
+    prek_bin = _resolve_prek()
+    repo_root = _repo_root(git_bin, Path.cwd())
+    config_path = repo_root / ".pre-commit-config.yaml"
+    if not config_path.is_file():
+        msg = "secret-scan: missing .pre-commit-config.yaml"
+        raise RuntimeError(msg)
+    files = _list_candidate_files(git_bin, repo_root)
+    index_blobs = _list_differing_index_blobs(git_bin, repo_root, set(files))
+    return (git_bin, prek_bin, repo_root, config_path, files, index_blobs)
 
 
 def main() -> int:
-    """Run redacted `gitleaks` and `detect-private-key` hooks over worktree and staged files.
+    """Run redacted `gitleaks` and `detect-private-key` hooks over worktree and index blobs.
 
     Returns:
         Zero if no secrets are found, or a non-zero exit code on detection or setup error.
     """
     try:
-        git_bin = _require_executable("git")
-        prek_bin = _resolve_prek()
-        repo_root = _repo_root(git_bin, Path.cwd())
-        files = _list_candidate_files(git_bin, repo_root)
-        staged_blobs = _list_differing_staged_blobs(git_bin, repo_root)
+        git_bin, prek_bin, repo_root, config_path, files, index_blobs = _prepare_scan_inputs()
     except RuntimeError as exc:
         sys.stderr.write(f"{exc}\n")
         return 2
 
     env = _prek_env(repo_root)
     if files:
-        worktree_rc = _run_hooks_over_files(prek_bin, repo_root, env, files)
+        worktree_rc = _run_hooks_over_files(prek_bin, config_path, repo_root, env, files)
         if worktree_rc != 0:
             return worktree_rc
 
-    if staged_blobs:
+    if index_blobs:
         try:
-            return _scan_staged_blobs(git_bin, prek_bin, repo_root, env, staged_blobs)
+            return _scan_index_blobs(git_bin, prek_bin, repo_root, env, index_blobs)
         except RuntimeError as exc:
             sys.stderr.write(f"{exc}\n")
             return 2

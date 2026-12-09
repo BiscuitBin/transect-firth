@@ -78,6 +78,14 @@ py-typecheck:
     uv run --frozen mypy
     uv run --frozen python scripts/check_py_typecheck.py
 
+# Run ruff checks scoped to staged files on commit or tracked files in `just lint`.
+py-lint-hook:
+    uv run --frozen python scripts/check_hook_scope.py py-lint
+
+# Run mypy checks scoped to staged files on commit or tracked files in `just lint`.
+py-typecheck-hook:
+    uv run --frozen python scripts/check_hook_scope.py py-typecheck
+
 # Check TOML formatting and lint rules offline without honoring document schemas.
 toml-check:
     uv run --frozen python scripts/check_toml.py
@@ -85,7 +93,7 @@ toml-check:
 # Run all pre-commit hooks across the repository without modifying files.
 lint:
     uv run --frozen python scripts/install_hooks.py --verify-lychee
-    uv run --frozen prek run --all-files
+    TRANSECT_FIRTH_HOOK_SCOPE=tracked uv run --frozen prek run --config .pre-commit-config.yaml --all-files
 
 # Run the test suite.
 py-test *args:
@@ -106,5 +114,6 @@ check:
         lock-check \
         py-lint \
         py-typecheck \
+        toml-check \
         lint \
         py-test

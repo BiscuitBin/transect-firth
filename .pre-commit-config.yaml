@@ -31,7 +31,7 @@ repos:
         entry: >-
           sh -c 'status=0; for f in "$@"; do
           env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML
-          gitleaks dir --redact --no-banner --no-color --log-level warn --verbose --gitleaks-ignore-path . -- "$f" || status=1;
+          gitleaks dir --redact --no-banner --no-color --log-level warn --verbose --gitleaks-ignore-path /dev/null --ignore-gitleaks-allow -- "$f" || status=1;
           done; exit "$status"' --
         pass_filenames: true
 
@@ -54,14 +54,14 @@ repos:
     hooks:
       - id: py-lint
         name: py-lint
-        entry: just py-lint
+        entry: just py-lint-hook
         language: system
         pass_filenames: false
         files: ^(.*\.pyi?|ruff\.toml|scripts/ruff\.toml)$
 
       - id: py-typecheck
         name: py-typecheck
-        entry: just py-typecheck
+        entry: just py-typecheck-hook
         language: system
         pass_filenames: false
         files: ^(.*\.pyi?|mypy\.ini)$

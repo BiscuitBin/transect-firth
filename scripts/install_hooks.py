@@ -35,7 +35,7 @@ HOOK_COMMAND = (
     "-u UV_PROJECT -u UV_WORKING_DIR -u UV_NO_PROJECT -u UV_NO_DEV "
     "-u UV_NO_DEFAULT_GROUPS -u UV_NO_GROUP -u UV_NO_SYNC "
     "-u UV_ISOLATED -u UV_SYSTEM_PYTHON -u UV_NO_CONFIG -u UV_CONFIG_FILE "
-    'UV_OFFLINE=1 uv run --frozen --offline --no-sync prek "$@"; '
+    'UV_OFFLINE=1 TRANSECT_FIRTH_HOOK_SCOPE=staged uv run --frozen --offline --no-sync prek "$@"; '
     "fi; "
     "if git cat-file -e HEAD:.pre-commit-config.yaml 2>/dev/null "
     "|| git cat-file -e :.pre-commit-config.yaml 2>/dev/null; then "
@@ -78,6 +78,7 @@ _CONFLICTING_UV_ENV_VARS: tuple[str, ...] = (
     "UV_PROJECT_ENVIRONMENT",
     "PYTHONPATH",
     "PYTHONSTARTUP",
+    "TRANSECT_FIRTH_HOOK_SCOPE",
     "UV_PROJECT",
     "UV_WORKING_DIR",
     "UV_NO_PROJECT",
@@ -1170,7 +1171,9 @@ def inspect_installed_hook(
             msg = f"install-hooks: unreadable pre-commit shim at {shim_path}: {exc}"
             raise RuntimeError(msg) from exc
         has_exact_exec = any(
-            line.strip().startswith(expected_exec_prefix) for line in shim_text.splitlines()
+            line.strip().startswith(expected_exec_prefix)
+            and "--config=.pre-commit-config.yaml" in line
+            for line in shim_text.splitlines()
         )
         if (
             os.access(shim_path, os.X_OK)
@@ -1187,6 +1190,7 @@ def inspect_installed_hook(
         if (
             hook_event == "pre-commit"
             and hook_cmd.startswith(expected_exec_prefix)
+            and "--config=.pre-commit-config.yaml" in hook_cmd
             and ".venv" not in hook_cmd
         ):
             return InstalledHook(
@@ -1217,6 +1221,8 @@ def install_shared_hook(
     cmd = [
         prek_bin,
         "install",
+        "--config",
+        ".pre-commit-config.yaml",
         "--hook-type=pre-commit",
         "--hook-command",
         HOOK_COMMAND,
@@ -1246,8 +1252,9 @@ def install_shared_hook(
 def prepare_hook_envs(repo_root: Path, prek_bin: str) -> None:
     """Pre-build all hook environments for both check and fix configs without GitHub tokens."""
     env = _env_without_tokens()
+    check_config = repo_root / ".pre-commit-config.yaml"
     _run_checked(
-        [prek_bin, "prepare-hooks"],
+        [prek_bin, "prepare-hooks", "--config", str(check_config)],
         cwd=repo_root,
         env=env,
         description="prek prepare-hooks (.pre-commit-config.yaml)",

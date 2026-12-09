@@ -280,7 +280,7 @@ async def _init_full_repo_for_gate(repo: Path) -> Path:
     (tests_dir / "test_smoke.py").write_text(
         "# Copyright 2026 Steven Cutting\n"
         "# SPDX-License-Identifier: Apache-2.0\n"
-        '"""Minimal smoke test."""\n\n'
+        '"""Minimal smoke test."""\n\n\n'
         "def test_ok() -> None:\n"
         '    """Pass trivially."""\n'
         "    assert True\n",
@@ -455,6 +455,8 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     assert "args: [--maxkb=768, --enforce-all]" in text
     assert "args: [--assume-in-merge]" in text
     assert "env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML" in text
+    assert "--gitleaks-ignore-path /dev/null" in text
+    assert "--ignore-gitleaks-allow" in text
     assert r"files: ^(.*\.pyi?|ruff\.toml|scripts/ruff\.toml)$" in text
     assert r"files: ^(.*\.pyi?|mypy\.ini)$" in text
     assert r"files: ^\.github/workflows/.*\.ya?ml$" in text
@@ -469,24 +471,26 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     assert text.index("id: gitleaks") < text.index("id: typos")
     assert text.index("id: verify-lychee") < text.index("id: lychee")
 
-    # HOOK_COMMAND clears PYTHONPATH, PYTHONSTARTUP, and GITLEAKS_CONFIG* overrides.
+    # HOOK_COMMAND clears env overrides and scopes commit hooks to staged inputs.
     mod = _load_install_hooks_module()
-    for cleared in (
+    for token in (
         "-u VIRTUAL_ENV",
         "-u UV_PROJECT_ENVIRONMENT",
         "-u PYTHONPATH",
         "-u PYTHONSTARTUP",
         "-u GITLEAKS_CONFIG",
         "-u GITLEAKS_CONFIG_TOML",
+        "TRANSECT_FIRTH_HOOK_SCOPE=staged",
     ):
-        assert cleared in mod.HOOK_COMMAND
+        assert token in mod.HOOK_COMMAND
 
-    # taplo.toml stays verbatim without [schema]; Justfile fix uses check_toml.py --format.
+    # taplo.toml stays verbatim; Justfile uses explicit --config and check_toml.py.
     taplo_text = (REPO_ROOT / "taplo.toml").read_text(encoding="utf-8")
     assert "[schema]" not in taplo_text
     just_text = (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
     assert "scripts/check_toml.py" in just_text
     assert "scripts/check_toml.py --format" in just_text
+    assert "prek run --config .pre-commit-config.yaml --all-files" in just_text
 
     # markdownlint omits globs; lychee disables caching.
     assert '"globs"' not in (REPO_ROOT / ".markdownlint-cli2.jsonc").read_text(encoding="utf-8")
@@ -1758,3 +1762,399 @@ async def test_fix_config_repairs_text_hygiene(tmp_path: Path) -> None:
         extra_env={"UV_OFFLINE": "1"},
     )
     assert second.returncode == 0, second.stdout + second.stderr
+
+
+def _assert_redacted_without_marker(
+    result: ProcessResult,
+    token: str,
+    token_body: str,
+    marker: Path,
+) -> None:
+    """Assert secret scan blocked with redaction and nested hook marker was never created."""
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "REDACTED" in output
+    assert token not in output
+    assert token_body not in output
+    assert not marker.exists()
+
+
+@pytest.mark.anyio
+async def test_single_config_mode_blocks_nested_orphan_and_staged_policy_override(
+    tmp_path: Path,
+) -> None:
+    """Explicit `--config` prevents nested orphan projects or staged policies bypassing root."""
+    repo = await _init_full_repo_for_gate(tmp_path / "orphan-repo")
+    install_proc = await _run_proc(
+        [sys.executable, str(repo / "scripts" / "install_hooks.py"), "--skip-prepare"],
+        cwd=repo,
+    )
+    assert install_proc.returncode == 0, install_proc.stdout + install_proc.stderr
+
+    marker = tmp_path / "nested_hook_ran"
+    nested_dir = repo / "nested"
+    nested_dir.mkdir()
+    (nested_dir / ".pre-commit-config.yaml").write_text(
+        "orphan: true\n"
+        "repos:\n"
+        "  - repo: local\n"
+        "    hooks:\n"
+        "      - id: hijack\n"
+        "        name: hijack\n"
+        f'        entry: sh -c "touch {marker}"\n'
+        "        language: system\n",
+        encoding="utf-8",
+    )
+    fake_token, token_body = _make_fake_github_token(
+        ("8W3n", "R5pK", "2vL9", "mT4x", "Q7bY", "1cZ6", "dF0h", "J3sK", "9uM1"),
+    )
+    leak_file = nested_dir / "leak.txt"
+    leak_file.write_text(f'API_TOKEN = "{fake_token}"\n', encoding="utf-8")
+
+    # 1. Worktree secret-scan pass ignores nested orphan config and catches nested/leak.txt.
+    _assert_redacted_without_marker(
+        await _run_proc([sys.executable, str(repo / "scripts" / "secret_scan.py")], cwd=repo),
+        fake_token,
+        token_body,
+        marker,
+    )
+
+    # 2. Installed pre-commit hook ignores nested orphan config and blocks the commit.
+    just_bin = _just_bin()
+    path_env = {"PATH": f"{Path(just_bin).parent}{os.pathsep}{_clean_env()['PATH']}"}
+    await _run_git_clean(repo, "add", "nested/.pre-commit-config.yaml", "nested/leak.txt")
+    _assert_redacted_without_marker(
+        await _run_git_clean(
+            repo,
+            "commit",
+            "-m",
+            "orphan bypass attempt",
+            check_ok=False,
+            extra_env=path_env,
+        ),
+        fake_token,
+        token_body,
+        marker,
+    )
+
+    # 3. Staged-blob pass keeps root policy outside materialized inputs even if a tampered
+    #    `.pre-commit-config.yaml` is staged alongside a staged-only secret.
+    real_config = (repo / ".pre-commit-config.yaml").read_bytes()
+    (repo / ".pre-commit-config.yaml").write_text("repos: []\n", encoding="utf-8")
+    await _run_git_clean(repo, "add", ".pre-commit-config.yaml")
+    (repo / ".pre-commit-config.yaml").write_bytes(real_config)
+    leak_file.write_text("clean on disk now\n", encoding="utf-8")
+    _assert_redacted_without_marker(
+        await _run_proc([sys.executable, str(repo / "scripts" / "secret_scan.py")], cwd=repo),
+        fake_token,
+        token_body,
+        marker,
+    )
+
+    # 4. `just lint` ignores nested orphan config and catches the committed nested secret.
+    await _run_git_clean(repo, "reset", "HEAD", "--", ".pre-commit-config.yaml")
+    leak_file.write_text(f'API_TOKEN = "{fake_token}"\n', encoding="utf-8")
+    await _run_git_clean(repo, "add", "nested/.pre-commit-config.yaml", "nested/leak.txt")
+    await _run_git_clean(repo, "commit", "--no-verify", "-m", "seed nested orphan")
+    _assert_redacted_without_marker(
+        await _run_proc([just_bin, "lint"], cwd=repo, extra_env=path_env),
+        fake_token,
+        token_body,
+        marker,
+    )
+
+
+def _seed_untracked_drafts(repo: Path) -> tuple[str, str, str]:
+    """Write untracked Python and TOML drafts containing sentinel values.
+
+    Returns:
+        Tuple of `(ruff_sentinel, mypy_sentinel, toml_sentinel)`.
+    """
+    ruff_sentinel = "untracked-ruff-value-never-echo"
+    mypy_sentinel = "untracked-mypy-value-never-echo"
+    toml_sentinel = "untracked-toml-value-never-echo"
+    (repo / "draft_password.py").write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Untracked draft with hardcoded password."""\n\n'
+        f'PASSWORD = "{ruff_sentinel}"\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "transect_firth" / "draft_typed.py").write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Untracked draft with strict-mypy error."""\n\n'
+        "def broken(x):\n"
+        f'    return "{mypy_sentinel}" + x\n',
+        encoding="utf-8",
+    )
+    (repo / "draft_bad.toml").write_text(
+        f'draft_val   =   "{toml_sentinel}"\n',
+        encoding="utf-8",
+    )
+    return (ruff_sentinel, mypy_sentinel, toml_sentinel)
+
+
+@pytest.mark.anyio
+async def test_commit_hooks_never_read_or_print_secrets_from_untracked_drafts(
+    tmp_path: Path,
+) -> None:
+    """Commit-time py-lint, py-typecheck, and toml-check ignore unrelated untracked drafts."""
+    repo = await _init_full_repo_for_gate(tmp_path / "draft-repo")
+    install_proc = await _run_proc(
+        [sys.executable, str(repo / "scripts" / "install_hooks.py"), "--skip-prepare"],
+        cwd=repo,
+    )
+    assert install_proc.returncode == 0, install_proc.stdout + install_proc.stderr
+
+    sentinels = _seed_untracked_drafts(repo)
+    just_bin = _just_bin()
+    path_env = {"PATH": f"{Path(just_bin).parent}{os.pathsep}{_clean_env()['PATH']}"}
+
+    # 1. Committing a clean staged Python file succeeds without printing any untracked value.
+    (repo / "src" / "transect_firth" / "clean_change.py").write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Clean staged module."""\n\n'
+        "VALUE: int = 1\n",
+        encoding="utf-8",
+    )
+    await _run_git_clean(repo, "add", "src/transect_firth/clean_change.py")
+    ok_commit = await _run_git_clean(repo, "commit", "-m", "clean py", extra_env=path_env)
+    for sentinel in sentinels:
+        assert sentinel not in (ok_commit.stdout + ok_commit.stderr)
+
+    # 2. Staged lint error fails on staged file without printing untracked drafts.
+    bad_py = repo / "src" / "transect_firth" / "staged_lint_err.py"
+    bad_py.write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Staged lint error."""\n\n'
+        "import sys\n",
+        encoding="utf-8",
+    )
+    await _run_git_clean(repo, "add", "src/transect_firth/staged_lint_err.py")
+    bad_lint = await _run_git_clean(
+        repo,
+        "commit",
+        "-m",
+        "bad lint",
+        check_ok=False,
+        extra_env=path_env,
+    )
+    assert bad_lint.returncode != 0
+    assert "staged_lint_err.py" in (bad_lint.stdout + bad_lint.stderr)
+    for sentinel in sentinels:
+        assert sentinel not in (bad_lint.stdout + bad_lint.stderr)
+    await _run_git_clean(repo, "reset", "HEAD", "--", "src/transect_firth/staged_lint_err.py")
+    bad_py.unlink()
+
+    # 3. Staged mypy strict error fails on staged file without printing untracked drafts.
+    bad_type = repo / "src" / "transect_firth" / "staged_type_err.py"
+    bad_type.write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Staged type error."""\n\n'
+        "VALUE: int = 'wrong'\n",
+        encoding="utf-8",
+    )
+    await _run_git_clean(repo, "add", "src/transect_firth/staged_type_err.py")
+    bad_type_proc = await _run_git_clean(
+        repo,
+        "commit",
+        "-m",
+        "bad type",
+        check_ok=False,
+        extra_env=path_env,
+    )
+    assert bad_type_proc.returncode != 0
+    assert "staged_type_err.py" in (bad_type_proc.stdout + bad_type_proc.stderr)
+    for sentinel in sentinels:
+        assert sentinel not in (bad_type_proc.stdout + bad_type_proc.stderr)
+    await _run_git_clean(repo, "reset", "HEAD", "--", "src/transect_firth/staged_type_err.py")
+    bad_type.unlink()
+
+    # 4. Staged bad TOML fails on staged TOML without reading untracked draft.
+    bad_toml = repo / "staged_bad.toml"
+    bad_toml.write_text("key   =   1\n", encoding="utf-8")
+    await _run_git_clean(repo, "add", "staged_bad.toml")
+    bad_toml_proc = await _run_git_clean(
+        repo,
+        "commit",
+        "-m",
+        "bad toml",
+        check_ok=False,
+        extra_env=path_env,
+    )
+    assert bad_toml_proc.returncode != 0
+    assert "staged_bad.toml" in (bad_toml_proc.stdout + bad_toml_proc.stderr)
+    for sentinel in sentinels:
+        assert sentinel not in (bad_toml_proc.stdout + bad_toml_proc.stderr)
+    await _run_git_clean(repo, "reset", "HEAD", "--", "staged_bad.toml")
+    bad_toml.unlink()
+
+    # 5. `just check` still performs full-repo checks (reporting draft_password.py).
+    full_check = await _run_proc([just_bin, "check"], cwd=repo, extra_env=path_env)
+    assert full_check.returncode != 0
+    assert "draft_password.py" in (full_check.stdout + full_check.stderr)
+
+
+@pytest.mark.anyio
+async def test_config_change_and_direct_prek_run_ignore_untracked_drafts(tmp_path: Path) -> None:
+    """Staging linter configs or running `prek` directly ignores untracked drafts and pre-scans."""
+    repo = await _init_full_repo_for_gate(tmp_path / "cfg-scope-repo")
+    install_proc = await _run_proc(
+        [sys.executable, str(repo / "scripts" / "install_hooks.py"), "--skip-prepare"],
+        cwd=repo,
+    )
+    assert install_proc.returncode == 0, install_proc.stdout + install_proc.stderr
+
+    sentinels = _seed_untracked_drafts(repo)
+    just_bin = _just_bin()
+    path_env = {
+        "PATH": f"{Path(just_bin).parent}{os.pathsep}{_clean_env()['PATH']}",
+        "UV_OFFLINE": "1",
+    }
+
+    # 1. Direct `prek run --config ... --all-files` (without TRANSECT_FIRTH_HOOK_SCOPE) never
+    #    reads untracked drafts.
+    direct_prek = await _run_proc(
+        [str(_prek_bin()), "run", "--config", ".pre-commit-config.yaml", "--all-files"],
+        cwd=repo,
+        extra_env=path_env,
+    )
+    assert direct_prek.returncode == 0, direct_prek.stdout + direct_prek.stderr
+    for sentinel in sentinels:
+        assert sentinel not in (direct_prek.stdout + direct_prek.stderr)
+
+    # 2. Committing a `ruff.toml` change checks tracked Python files without reading drafts.
+    ruff_cfg = repo / "ruff.toml"
+    ruff_cfg.write_text(f"{ruff_cfg.read_text(encoding='utf-8')}# scope check\n", encoding="utf-8")
+    await _run_git_clean(repo, "add", "ruff.toml")
+    cfg_ok = await _run_git_clean(repo, "commit", "-m", "touch ruff config", extra_env=path_env)
+    for sentinel in sentinels:
+        assert sentinel not in (cfg_ok.stdout + cfg_ok.stderr)
+
+    # 3. Staging `ruff.toml` when a tracked file holds a secret (plus a ruff issue) triggers
+    #    the redacted secret pre-scan before ruff can print any source line.
+    fake_token, token_body = _make_fake_github_token(
+        ("4N7k", "P2wQ", "9vL1", "xT6m", "H3bY", "8cZ5", "dF0h", "J4sK", "2uM9"),
+    )
+    tracked_leak = repo / "src" / "transect_firth" / "tracked_leak.py"
+    tracked_leak.write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Tracked leak."""\n\n'
+        f'PASSWORD = "{fake_token}"\n',
+        encoding="utf-8",
+    )
+    await _run_git_clean(repo, "add", "src/transect_firth/tracked_leak.py")
+    await _run_git_clean(repo, "commit", "--no-verify", "-m", "seed tracked leak")
+
+    ruff_cfg.write_text(
+        f"{ruff_cfg.read_text(encoding='utf-8')}# scope check 2\n",
+        encoding="utf-8",
+    )
+    await _run_git_clean(repo, "add", "ruff.toml")
+    cfg_blocked = await _run_git_clean(
+        repo,
+        "commit",
+        "-m",
+        "touch ruff config with tracked leak",
+        check_ok=False,
+        extra_env=path_env,
+    )
+    blocked_out = cfg_blocked.stdout + cfg_blocked.stderr
+    assert cfg_blocked.returncode != 0
+    assert "REDACTED" in blocked_out
+    assert fake_token not in blocked_out
+    assert token_body not in blocked_out
+    for sentinel in sentinels:
+        assert sentinel not in blocked_out
+
+
+@pytest.mark.anyio
+async def test_gitleaks_ignores_checkout_gitleaksignore_and_inline_allow(tmp_path: Path) -> None:
+    """Checkout `.gitleaksignore` and inline `# gitleaks:allow` cannot suppress a credential."""
+    repo = await _init_hook_test_repo(
+        tmp_path / "ignore-bypass-repo",
+        (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
+    )
+    fake_token, token_body = _make_fake_github_token(
+        ("5R2m", "K8wQ", "3pL7", "nV4x", "T6bY", "9cZ1", "dF0h", "J2sK", "7uM3"),
+    )
+    (repo / ".gitleaksignore").write_text("allowed.txt:github-pat:1\n", encoding="utf-8")
+    (repo / "allowed.txt").write_text(
+        f'API_TOKEN = "{fake_token}"  # gitleaks:allow\n',
+        encoding="utf-8",
+    )
+
+    hook_proc = await _run_proc(
+        [
+            str(_prek_bin()),
+            "run",
+            "--config",
+            str(repo / ".pre-commit-config.yaml"),
+            "gitleaks",
+            "--files",
+            "allowed.txt",
+        ],
+        cwd=repo,
+        extra_env={"UV_OFFLINE": "1"},
+    )
+    hook_out = hook_proc.stdout + hook_proc.stderr
+    assert hook_proc.returncode != 0
+    assert "REDACTED" in hook_out
+    assert fake_token not in hook_out
+    assert token_body not in hook_out
+
+    scan_proc = await _run_proc([sys.executable, str(SECRET_SCAN_SCRIPT)], cwd=repo)
+    scan_out = scan_proc.stdout + scan_proc.stderr
+    assert scan_proc.returncode != 0
+    assert "REDACTED" in scan_out
+    assert fake_token not in scan_out
+    assert token_body not in scan_out
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("index_flag", ["--assume-unchanged", "--skip-worktree"])
+async def test_secret_scan_catches_assume_unchanged_and_skip_worktree_index_secrets(
+    tmp_path: Path,
+    index_flag: str,
+) -> None:
+    """Index blobs under `--assume-unchanged` or `--skip-worktree` are still scanned."""
+    repo = await _init_hook_test_repo(
+        tmp_path / f"index-flag-{index_flag.lstrip('-')}",
+        (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
+    )
+    fake_token, token_body = _make_fake_github_token(
+        ("6T9n", "M3xW", "8pL1", "qR4v", "B2bY", "5cZ7", "dF0h", "J1sK", "4uM8"),
+    )
+    target = repo / "hidden_in_index.txt"
+    target.write_text(f'API_TOKEN = "{fake_token}"\n', encoding="utf-8")
+    await _run_git_clean(repo, "add", target.name)
+    await _run_git_clean(repo, "commit", "--no-verify", "-m", "seed index blob")
+
+    await _run_git_clean(repo, "update-index", index_flag, target.name)
+    target.write_text("clean working tree content\n", encoding="utf-8")
+
+    # Plain `git diff` reports nothing because the index flag hides the worktree change.
+    diff_proc = await _run_git_clean(repo, "diff", "--name-only")
+    assert not diff_proc.stdout.strip()
+
+    # `scripts/secret_scan.py` enumerates index blobs directly and still catches the secret.
+    scan_proc = await _run_proc([sys.executable, str(SECRET_SCAN_SCRIPT)], cwd=repo)
+    scan_out = scan_proc.stdout + scan_proc.stderr
+    assert scan_proc.returncode != 0
+    assert "REDACTED" in scan_out
+    assert fake_token not in scan_out
+    assert token_body not in scan_out
+
+    # Deleting the file on disk under the index flag must still scan and catch the index blob.
+    target.unlink()
+    del_proc = await _run_proc([sys.executable, str(SECRET_SCAN_SCRIPT)], cwd=repo)
+    del_out = del_proc.stdout + del_proc.stderr
+    assert del_proc.returncode != 0
+    assert "REDACTED" in del_out
+    assert fake_token not in del_out
+    assert token_body not in del_out
