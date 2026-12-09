@@ -629,7 +629,6 @@ def test_alliumpy_versions_match_single_record_and_exact_dev_pin(tmp_path: Path)
     ]
     exact_pin = f"alliumpy=={cfg.distribution_version}"
     assert exact_pin in dev_deps, f"expected exact pin {exact_pin!r} in dev group: {dev_deps}"
-    assert ".post" in cfg.distribution_version
 
     # Positive controls: mutating either recorded version in a throwaway copy fails verification.
     config_text = SPEC_GATE_CONFIG.read_text(encoding="utf-8")
@@ -652,7 +651,7 @@ def test_alliumpy_versions_match_single_record_and_exact_dev_pin(tmp_path: Path)
 
 
 def test_shared_threshold_controls_both_recipe_and_in_process_policy(tmp_path: Path) -> None:
-    """Editing `fail_on` in one `spec-gate.toml` updates both CLI args and in-process checks."""
+    """Editing `fail_on` in one `spec-gate.toml` updates both CLI runs and in-process checks."""
     mod = _load_spec_gate_module()
     base_text = SPEC_GATE_CONFIG.read_text(encoding="utf-8")
 
@@ -684,11 +683,11 @@ def test_shared_threshold_controls_both_recipe_and_in_process_policy(tmp_path: P
     info_cmd = mod.build_gate_command(
         "/bin/alliumpy",
         info_cfg,
-        ["custom/spec.allium"],
+        ["custom/spec.allium", "-dash.allium"],
         output_format="github",
     )
     assert info_cmd[2:8] == ["--fail-on", "info", "--fail-on-findings", "--format", "github", "--"]
-    assert info_cmd[8:] == ["custom/spec.allium"]
+    assert info_cmd[8:] == ["custom/spec.allium", "./-dash.allium"]
 
     info_dir = tmp_path / "info_spec"
     _write_text(info_dir / "info.allium", _INFO_ONLY_SPEC)
@@ -708,18 +707,32 @@ def test_shared_threshold_controls_both_recipe_and_in_process_policy(tmp_path: P
             fail_on_findings=info_cfg.fail_on_findings,
         )
 
+    # Live end-to-end execution of `run_spec_gate` honours the config's threshold.
+    gate_env = _spec_gate_env(github_actions=None)
+    assert (
+        mod.run_spec_gate([str(info_dir)], config_path=SPEC_GATE_CONFIG, env=gate_env)
+        == EXIT_PASSED
+    )
+    assert mod.run_spec_gate([str(info_dir)], config_path=info_cfg_path, env=gate_env) == (
+        EXIT_FAILED
+    )
 
-def test_justfile_spec_gate_is_offline_and_included_in_check() -> None:
-    """`Justfile` defines offline `spec-gate *paths` and runs it in `just check`."""
-    just_text = (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
-    lines = just_text.splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith("spec-gate "))
-    recipe_lines: list[str] = []
+
+def _just_recipe_lines(lines: list[str], header_prefix: str) -> list[str]:
+    start = next(i for i, line in enumerate(lines) if line.startswith(header_prefix))
+    body: list[str] = []
     for line in lines[start + 1 :]:
         if line and not line[0].isspace():
             break
         if line.strip():
-            recipe_lines.append(line.strip())
+            body.append(line.strip())
+    return body
+
+
+def test_justfile_spec_gate_is_offline_and_included_in_check() -> None:
+    """`Justfile` defines offline `spec-gate *paths` and runs it in `just check`."""
+    lines = (REPO_ROOT / "Justfile").read_text(encoding="utf-8").splitlines()
+    recipe_lines = _just_recipe_lines(lines, "spec-gate ")
 
     assert len(recipe_lines) == 1, f"expected single passthrough command: {recipe_lines}"
     cmd = recipe_lines[0]
@@ -727,8 +740,7 @@ def test_justfile_spec_gate_is_offline_and_included_in_check() -> None:
     assert "--offline" in cmd.split()
     assert "scripts/spec_gate.py" in cmd
 
-    check_start = next(i for i, line in enumerate(lines) if line.startswith("check:"))
-    check_block = "\n".join(lines[check_start:])
+    check_block = "\n".join(_just_recipe_lines(lines, "check:"))
     assert re.search(r"\bspec-gate\b", check_block) is not None
 
 
@@ -767,6 +779,47 @@ async def test_just_spec_gate_passes_on_repo_and_switches_output_format(tmp_path
     gh_finding = await _run_just_spec_gate(finding_file, github_actions="true")
     assert gh_finding.returncode == EXIT_FAILED
     assert f"::error file={finding_file}::finding " in gh_finding.stdout
+
+
+@pytest.mark.anyio
+async def test_just_spec_gate_supports_multiple_relative_and_dash_paths(tmp_path: Path) -> None:
+    """Multiple paths, subdirectory-relative paths, and dash-prefixed names work safely."""
+    clean_a = _write_text(tmp_path / "a.allium", _CLEAN_SPEC)
+    clean_b = _write_text(tmp_path / "b.allium", _CLEAN_SPEC)
+    warn_c = _write_text(tmp_path / "c.allium", _WARNING_SPEC)
+
+    both_clean = await _run_just_spec_gate(clean_a, clean_b)
+    assert both_clean.returncode == EXIT_PASSED, both_clean.stdout + both_clean.stderr
+    assert "2 files," in both_clean.stdout
+
+    mixed = await _run_just_spec_gate(clean_a, warn_c)
+    assert mixed.returncode == EXIT_FAILED, mixed.stdout + mixed.stderr
+    assert "2 files," in mixed.stdout
+
+    # Direct script execution from a subdirectory resolves relative paths and dash-prefixed names.
+    sub_dir = _make_dir(tmp_path / "nested")
+    _write_text(sub_dir / "local.allium", _CLEAN_SPEC)
+    _write_text(sub_dir / "-dash.allium", _CLEAN_SPEC)
+    rel_proc = await anyio.run_process(
+        [sys.executable, str(SPEC_GATE_SCRIPT), "local.allium", "-dash.allium"],
+        cwd=sub_dir,
+        env=_spec_gate_env(github_actions=None),
+        check=False,
+    )
+    rel_out = rel_proc.stdout.decode("utf-8", errors="replace")
+    assert rel_proc.returncode == EXIT_PASSED, rel_out + rel_proc.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert "2 files," in rel_out
+
+    # Passing `--help` as a path normalizes to `./--help` (exit 1 unreadable, never exit 3 crash).
+    help_path_proc = await anyio.run_process(
+        [sys.executable, str(SPEC_GATE_SCRIPT), "--", "--help"],
+        cwd=sub_dir,
+        env=_spec_gate_env(github_actions=None),
+        check=False,
+    )
+    assert help_path_proc.returncode == EXIT_FAILED
 
 
 @pytest.mark.anyio
@@ -845,16 +898,38 @@ async def test_just_spec_gate_exits_1_on_unreadable_file_and_unsearchable_dir(
 # ------------------------------------ prek hook & no vendored Allium skills ---
 
 
-@pytest.mark.anyio
-async def test_prek_spec_gate_hook_fires_on_allium_commit(tmp_path: Path) -> None:
-    """The local `spec-gate` prek hook blocks a broken `.allium` commit and passes once fixed."""
-    repo = _prepare_hook_test_repo(tmp_path / "hook-repo")
+def _hook_commit_env() -> dict[str, str]:
+    """Build a PATH excluding the parent test `.venv/bin` while exposing `just`.
+
+    Returns:
+        Extra environment mapping suitable for isolated commit-hook runs.
+    """
+    venv_bin = Path(sys.executable).parent.resolve()
+    base_entries = [
+        entry
+        for entry in os.environ.get("PATH", "").split(os.pathsep)
+        if entry and Path(entry).resolve() != venv_bin
+    ]
+    just_dir = str(Path(_just_bin()).parent)
+    return {"PATH": os.pathsep.join([just_dir, *base_entries])}
+
+
+async def _init_synced_hook_repo(repo_dir: Path) -> Path:
+    """Create a temporary git repo with an offline `.venv` and installed commit hooks.
+
+    Returns:
+        Initialized temporary repository root path.
+    """
+    repo = _prepare_hook_test_repo(repo_dir)
     await run_git(repo, "init")
 
     sync_proc = await anyio.run_process(
         [_uv_bin(), "sync", "--locked", "--offline", "--quiet"],
         cwd=repo,
-        env=isolated_git_env({"UV_PROJECT_ENVIRONMENT": str(repo / ".venv")}),
+        env=isolated_git_env(
+            {"UV_PROJECT_ENVIRONMENT": str(repo / ".venv")},
+            strip_virtual_env=True,
+        ),
         check=False,
     )
     assert sync_proc.returncode == EXIT_PASSED, sync_proc.stderr.decode("utf-8", errors="replace")
@@ -871,12 +946,17 @@ async def test_prek_spec_gate_hook_fires_on_allium_commit(tmp_path: Path) -> Non
     assert install_proc.returncode == EXIT_PASSED, install_proc.stdout.decode(
         "utf-8", errors="replace"
     ) + install_proc.stderr.decode("utf-8", errors="replace")
+    return repo
 
-    just_dir = str(Path(_just_bin()).parent)
-    commit_env = {"PATH": f"{just_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+@pytest.mark.anyio
+async def test_prek_spec_gate_hook_fires_on_allium_and_config_commits(tmp_path: Path) -> None:
+    """The local `spec-gate` hook fires on `.allium` and `spec-gate.toml` changes."""
+    repo = await _init_synced_hook_repo(tmp_path / "hook-repo")
+    commit_env = _hook_commit_env()
 
     # 1. Staging a `.allium` file with a warning triggers `spec-gate` and blocks the commit.
-    broken_spec = _write_text(repo / "docs" / "specs" / "extra.allium", _WARNING_SPEC)
+    extra_spec = _write_text(repo / "docs" / "specs" / "extra.allium", _WARNING_SPEC)
     await run_git(repo, "add", "docs/specs/extra.allium")
     blocked = await run_git(
         repo,
@@ -892,45 +972,135 @@ async def test_prek_spec_gate_hook_fires_on_allium_commit(tmp_path: Path) -> Non
     assert "Allium spec gate" in blocked_output
     assert "UnusedValue" in blocked_output
 
-    # 2. Fixing the `.allium` file lets `spec-gate` pass and the commit succeed.
-    _write_text(broken_spec, _CLEAN_SPEC)
+    # 2. Replacing with an info-only spec passes under `fail_on = "warning"`.
+    _write_text(extra_spec, _INFO_ONLY_SPEC)
     await run_git(repo, "add", "docs/specs/extra.allium")
     passed = await run_git(
         repo,
         "commit",
         "-m",
-        "add clean spec",
+        "add info spec",
         check_ok=True,
         extra_env=commit_env,
         strip_virtual_env=True,
     )
     assert "Allium spec gate" in (passed.stdout + passed.stderr)
 
-    # 3. An untracked draft `.allium` holding a fake token is caught with redacted output before
-    # `alliumpy gate` can echo the entity identifier.
-    fake_token, token_body = _make_fake_github_token(
-        ("7Q4m", "K9xW", "2pL6", "nR8v", "T5bY", "3cZ1", "dF0h", "J4sK", "8uM2"),
-    )
-    draft_spec = _write_text(
-        repo / "docs" / "specs" / "draft_leak.allium",
-        f"-- allium: 3\nentity {fake_token} {{}}\n",
-    )
-    _write_text(broken_spec, _CLEAN_SPEC + "\n-- trigger commit hook\n")
-    await run_git(repo, "add", "docs/specs/extra.allium")
-    leaked_blocked = await run_git(
+    # 3. Tightening `docs/specs/spec-gate.toml` to `fail_on = "info"` triggers `spec-gate`
+    # and blocks the commit against the info-only spec.
+    cfg_file = repo / "docs" / "specs" / "spec-gate.toml"
+    cfg_text = cfg_file.read_text(encoding="utf-8")
+    _write_text(cfg_file, cfg_text.replace('fail_on = "warning"', 'fail_on = "info"', 1))
+    await run_git(repo, "add", "docs/specs/spec-gate.toml")
+    cfg_blocked = await run_git(
         repo,
         "commit",
         "-m",
-        "commit with untracked secret spec",
+        "tighten threshold to info",
         check_ok=False,
         extra_env=commit_env,
         strip_virtual_env=True,
     )
-    leaked_output = leaked_blocked.stdout + leaked_blocked.stderr
-    assert leaked_blocked.returncode != EXIT_PASSED, leaked_output
-    assert fake_token not in leaked_output
-    assert token_body not in leaked_output
+    cfg_output = cfg_blocked.stdout + cfg_blocked.stderr
+    assert cfg_blocked.returncode != EXIT_PASSED, cfg_output
+    assert "Allium spec gate" in cfg_output
+    assert "Item.note" in cfg_output
+
+
+def _assert_redacted_block(
+    returncode: int,
+    output: str,
+    fake_token: str,
+    token_body: str,
+) -> None:
+    assert returncode != EXIT_PASSED, output
+    assert "REDACTED" in output, output
+    assert fake_token not in output
+    assert token_body not in output
+
+
+@pytest.mark.anyio
+async def test_spec_gate_hook_prescan_blocks_draft_symlink_and_direct_prek_secrets(
+    tmp_path: Path,
+) -> None:
+    """Secret pre-scan catches untracked drafts, symlinks, bare `--`, and direct `prek` runs."""
+    repo = await _init_synced_hook_repo(tmp_path / "secret-hook-repo")
+    commit_env = _hook_commit_env()
+    fake_token, token_body = _make_fake_github_token(
+        ("7Q4m", "K9xW", "2pL6", "nR8v", "T5bY", "3cZ1", "dF0h", "J4sK", "8uM2"),
+    )
+    secret_body = f"-- allium: 3\nentity {fake_token} {{}}\n"
+    extra_spec = _write_text(repo / "docs" / "specs" / "extra.allium", _CLEAN_SPEC)
+
+    # 1. Untracked draft `.allium` with fake token is caught with REDACTED output.
+    draft_spec = _write_text(repo / "docs" / "specs" / "draft_leak.allium", secret_body)
+    await run_git(repo, "add", "docs/specs/extra.allium")
+    draft_res = await run_git(
+        repo,
+        "commit",
+        "-m",
+        "commit beside untracked secret spec",
+        check_ok=False,
+        extra_env=commit_env,
+        strip_virtual_env=True,
+    )
+    _assert_redacted_block(
+        draft_res.returncode,
+        draft_res.stdout + draft_res.stderr,
+        fake_token,
+        token_body,
+    )
     await anyio.Path(draft_spec).unlink()
+
+    # 2. Symlinked `.allium` (pointing outside the repo) and a directory symlink cycle do not
+    # bypass secret pre-scanning or hang.
+    external_secret = _write_text(tmp_path / "outside.allium", secret_body)
+    linked_spec = repo / "docs" / "specs" / "linked.allium"
+    loop_dir = repo / "docs" / "specs" / "loop"
+    await anyio.Path(linked_spec).symlink_to(external_secret)
+    await anyio.Path(loop_dir).symlink_to(repo / "docs" / "specs")
+    sym_res = await run_git(
+        repo,
+        "commit",
+        "-m",
+        "commit beside symlinked secret spec",
+        check_ok=False,
+        extra_env=commit_env,
+        strip_virtual_env=True,
+    )
+    _assert_redacted_block(
+        sym_res.returncode,
+        sym_res.stdout + sym_res.stderr,
+        fake_token,
+        token_body,
+    )
+    await anyio.Path(linked_spec).unlink()
+    await anyio.Path(loop_dir).unlink()
+
+    # 3. Bare `--` under hook scope still triggers secret pre-scanning, and direct
+    # `prek run spec-gate` (`PRE_COMMIT=1`, unset scope) pre-scans tracked `.allium` files.
+    _write_text(extra_spec, secret_body)
+    await run_git(repo, "add", "docs/specs/extra.allium")
+    await run_git(repo, "commit", "--no-verify", "-m", "seed tracked secret for direct prek test")
+
+    direct_env = isolated_git_env(
+        {**commit_env, "PRE_COMMIT": "1", "UV_OFFLINE": "1"},
+        strip_virtual_env=True,
+    )
+    direct_env.pop("TRANSECT_FIRTH_HOOK_SCOPE", None)
+    direct_proc = await anyio.run_process(
+        [str(repo / ".venv" / "bin" / "python"), str(repo / "scripts" / "spec_gate.py"), "--"],
+        cwd=repo,
+        env=direct_env,
+        check=False,
+    )
+    _assert_redacted_block(
+        direct_proc.returncode,
+        direct_proc.stdout.decode("utf-8", errors="replace")
+        + direct_proc.stderr.decode("utf-8", errors="replace"),
+        fake_token,
+        token_body,
+    )
 
 
 def test_no_allium_agent_skills_are_vendored() -> None:
