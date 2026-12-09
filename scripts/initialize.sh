@@ -24,9 +24,10 @@ UV_PROJECT_ENVIRONMENT="$project_root/.venv"
 export UV_PROJECT_ENVIRONMENT
 uv sync --locked
 
-# Warm UV_CACHE_DIR with the build backend so offline builds and lock checks work
-# from a cold cache, even if `.venv` already existed. Everything goes into a
-# temporary directory outside the worktree.
+# Warm UV_CACHE_DIR with the build backend and locked runtime dependencies so
+# offline builds, lock checks, and wheel smoke tests work from a cold cache,
+# even if `.venv` already existed. Everything goes into a temporary directory
+# outside the worktree.
 tmp_base=${TMPDIR:-/tmp}
 warm_dir=$(mktemp -d "${tmp_base%/}/transect-firth-init.XXXXXX")
 trap 'rm -rf "$warm_dir"' EXIT
@@ -35,6 +36,10 @@ trap 'rm -rf "$warm_dir"' EXIT
     uv build --offline --no-create-gitignore --out-dir "$warm_dir/dist" >/dev/null 2>&1 \
         || uv build --no-create-gitignore --out-dir "$warm_dir/dist" >/dev/null
 )
+UV_PROJECT_ENVIRONMENT="$warm_dir/venv" \
+    uv sync --locked --offline --no-default-groups --no-install-project >/dev/null 2>&1 \
+    || UV_PROJECT_ENVIRONMENT="$warm_dir/venv" \
+        uv sync --locked --no-default-groups --no-install-project >/dev/null
 
 # Install the worktree-safe commit hook and prepare hook caches for offline checks.
 uv run --frozen python scripts/install_hooks.py

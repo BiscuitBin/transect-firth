@@ -1,0 +1,22 @@
+[run]
+branch = True
+source_pkgs = transect_firth
+parallel = True
+# Measure the Python subprocesses the tests start (the console script, python -m
+# transect_firth, the import probe); without it only in-process lines count.
+# INI syntax: one value, not the TOML list form.
+patch = subprocess
+
+[report]
+show_missing = True
+precision = 2
+# The floor is the Justfile's coverage_floor (--fail-under), never also here.
+# Exclude only these four patterns (replaces coverage defaults so `# pragma: no cover`
+# and bare `...` cannot hide uncovered lines).
+exclude_lines =
+  ^\s*if (?:typing\.)?TYPE_CHECKING:
+  ^\s*if __name__ == (["'])__main__\1:
+  ^\s*raise NotImplementedError\b
+  ^\s*@(?:typing\.)?overload\b
+# Clear the default `# pragma: no branch` exclusion as well.
+partial_branches =

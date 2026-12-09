@@ -8,7 +8,7 @@
 
 **Constraints:** Do not depend on, copy from or install biscuit-games-tooling. No receiver behaviour yet: nothing takes, stores, confirms or refuses a file. Pushing, opening pull requests and changing GitHub settings each need the maintainer's authorization.
 
-`.coveragerc`, adapted from rove `615d093`:
+`.coveragerc`, adapted from rove `615d093` and tightened per maintainer decision (2026-12-09) so only the four listed patterns are excluded (`exclude_lines` replaces defaults and empty `partial_branches` clears `# pragma: no branch`):
 
 ```ini
 [run]
@@ -22,12 +22,17 @@ patch = subprocess
 
 [report]
 show_missing = True
+precision = 2
 # The floor is the Justfile's coverage_floor (--fail-under), never also here.
-exclude_also =
-    if TYPE_CHECKING:
-    if __name__ == .__main__.:
-    raise NotImplementedError
-    @overload
+# Exclude only these four patterns (replaces coverage defaults so `# pragma: no cover`
+# and bare `...` cannot hide uncovered lines).
+exclude_lines =
+  ^\s*if (?:typing\.)?TYPE_CHECKING:
+  ^\s*if __name__ == (["'])__main__\1:
+  ^\s*raise NotImplementedError\b
+  ^\s*@(?:typing\.)?overload\b
+# Clear the default `# pragma: no branch` exclusion as well.
+partial_branches =
 ```
 
 - [ ] The check fails when combined line and branch coverage falls below 95%, with the floor set in exactly one place
