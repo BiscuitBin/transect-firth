@@ -30,7 +30,7 @@ JUSTFILE = REPO_ROOT / "Justfile"
 PRE_COMMIT_CONFIG = REPO_ROOT / ".pre-commit-config.yaml"
 
 _EXACT_TACH_PIN_RE = re.compile(r"^tach==(\d+\.\d+\.\d+)$")
-_MIN_BOUNDARY_UV_COMMANDS = 3
+_PYTEST_USAGE_ERROR = 4
 
 
 def _load_check_boundaries() -> ModuleType:
@@ -151,12 +151,14 @@ async def _run_proc(
 
 
 async def _run_tach(cwd: Path, *args: str) -> ProcessResult:
-    """Run the installed `tach` CLI in `cwd` with `NO_COLOR=1` via `anyio.run_process`.
+    """Run the installed `tach` CLI in `cwd` with sanitized env and `NO_COLOR=1`.
 
     Returns:
         Decoded process returncode, stdout, and stderr.
     """
-    env = os.environ.copy()
+    env = isolated_git_env(strip_virtual_env=True)
+    for var in ("PYTHONPATH", "PYTHONSTARTUP", "TACH_CACHE_DIR"):
+        env.pop(var, None)
     env["NO_COLOR"] = "1"
     proc = await anyio.run_process(
         [_tool_bin("tach"), *args],
@@ -241,7 +243,7 @@ def test_tach_toml_matches_bootstrap_architecture() -> None:
 
 
 def test_justfile_boundaries_recipe_is_offline_and_part_of_check() -> None:
-    """`just boundaries` runs `tach check`, `tach check-external`, and controls in `check`."""
+    """`just boundaries` runs `scripts/check_boundaries.py` offline and is part of `just check`."""
     lines = JUSTFILE.read_text(encoding="utf-8").splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("boundaries:"))
     recipe_lines: list[str] = []
@@ -252,12 +254,10 @@ def test_justfile_boundaries_recipe_is_offline_and_part_of_check() -> None:
             recipe_lines.append(line.strip())
 
     uv_lines = [line for line in recipe_lines if line.startswith("uv ")]
-    assert len(uv_lines) >= _MIN_BOUNDARY_UV_COMMANDS, recipe_lines
+    assert uv_lines, recipe_lines
     assert all("--frozen" in line.split() and "--offline" in line.split() for line in uv_lines), (
         uv_lines
     )
-    assert any("tach check" in line and "check-external" not in line for line in uv_lines)
-    assert any("tach check-external" in line for line in uv_lines)
     assert any("scripts/check_boundaries.py" in line for line in uv_lines)
 
     check_start = next(i for i, line in enumerate(lines) if line.startswith("check:"))
@@ -290,9 +290,12 @@ async def test_real_package_passes_tach_and_boundary_controls() -> None:
         env={**os.environ, "UV_OFFLINE": "1"},
         check=False,
     )
-    assert just_proc.returncode == 0, just_proc.stdout.decode(
+    just_out = just_proc.stdout.decode("utf-8", errors="replace") + just_proc.stderr.decode(
         "utf-8", errors="replace"
-    ) + just_proc.stderr.decode("utf-8", errors="replace")
+    )
+    assert just_proc.returncode == 0, just_out
+    assert "All modules validated!" in just_out
+    assert "All external dependencies validated!" in just_out
     assert not (REPO_ROOT / ".tach").exists()
 
 
@@ -323,6 +326,12 @@ async def test_real_package_passes_tach_and_boundary_controls() -> None:
         ('layers = ["entrypoint", "core"]', 'layers = ["core", "entrypoint"]', "layers"),
         ('layers = ["entrypoint", "core"]', 'layers = ["core"]', "layers"),
         ('source_roots = ["src"]', "source_roots = []", "source_roots"),
+        ('source_roots = ["src"]', 'source_roots = ["src", "."]', "source_roots"),
+        (
+            'source_roots = ["src"]',
+            'source_roots = ["src", "src/transect_firth"]',
+            "overlapping",
+        ),
         (
             'unused_ignore_directives = "error"',
             'unused_ignore_directives = "warn"',
@@ -332,6 +341,31 @@ async def test_real_package_passes_tach_and_boundary_controls() -> None:
             'require_ignore_directive_reasons = "error"',
             'require_ignore_directive_reasons = "off"',
             "require_ignore_directive_reasons",
+        ),
+        (
+            'unused_external_dependencies = "off"\n',
+            'unused_external_dependencies = "off"\n\n[external]\nexclude = ["anyio"]\n',
+            "[external].exclude",
+        ),
+        (
+            'path = "transect_firth.__main__"\n',
+            'path = "transect_firth.__main__"\nunchecked = true\n',
+            "unchecked",
+        ),
+        (
+            'path = "transect_firth.cli"\n',
+            'path = "transect_firth.cli"\nutility = true\n',
+            "utility",
+        ),
+        (
+            'depends_on = ["transect_firth.cli"]\n',
+            "",
+            "depends_on",
+        ),
+        (
+            'depends_on = ["transect_firth.cli"]',
+            'depends_on = ["transect_firth.cli", "transect_firth"]',
+            "transect_firth.__main__",
         ),
     ],
 )
@@ -386,14 +420,67 @@ def test_config_invariants_require_unused_external_error_when_runtime_deps_added
     assert mod.check_tach_config_invariants(repo) == []
 
 
-def test_config_invariants_reject_stray_yaml_tach_configs(tmp_path: Path) -> None:
-    """Stray `tach.yml` or `tach.yaml` files alongside `tach.toml` are rejected."""
+@pytest.mark.parametrize(
+    "stray_rel",
+    [
+        "tach.yml",
+        "tach.yaml",
+        "tach.domain.toml",
+        ".tach.toml",
+        "src/tach.toml",
+        "src/pyproject.toml",
+        "requirements.txt",
+        "src/requirements-dev.txt",
+    ],
+)
+def test_config_invariants_reject_stray_and_nested_configs(
+    tmp_path: Path,
+    stray_rel: str,
+) -> None:
+    """Stray tach configs, nested `pyproject.toml`, and `requirements*.txt` are rejected."""
     mod = _load_check_boundaries()
-    for stray_name in ("tach.yml", "tach.yaml"):
-        repo = _make_mini_repo(tmp_path / stray_name.replace(".", "_"))
-        (repo / stray_name).write_text("modules: []\n", encoding="utf-8")
-        errors = mod.check_tach_config_invariants(repo)
-        assert any(stray_name in err for err in errors), errors
+    repo = _make_mini_repo(tmp_path / stray_rel.replace("/", "_").replace(".", "_"))
+    target = repo / stray_rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("placeholder\n", encoding="utf-8")
+    errors = mod.check_tach_config_invariants(repo)
+    assert any(stray_rel in err for err in errors), errors
+
+
+def test_config_invariants_reject_broken_stray_tach_symlink(tmp_path: Path) -> None:
+    """A broken `tach.yml` symlink is still detected and rejected."""
+    mod = _load_check_boundaries()
+    repo = _make_mini_repo(tmp_path / "broken-symlink")
+    (repo / "tach.yml").symlink_to("nonexistent-target.yml")
+    errors = mod.check_tach_config_invariants(repo)
+    assert any("tach.yml" in err for err in errors), errors
+
+
+@pytest.mark.anyio
+async def test_tach_env_strips_ambient_python_cache_and_git_overrides(tmp_path: Path) -> None:
+    """`scripts/check_boundaries.py` strips ambient venv, Python, cache, and Git overrides."""
+    probe = (
+        "import importlib.util, json\n"
+        f"spec = importlib.util.spec_from_file_location('cb', {str(CHECK_BOUNDARIES_SCRIPT)!r})\n"
+        "assert spec is not None and spec.loader is not None\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "print(json.dumps(mod._tach_env()))\n"
+    )
+    poisoned = {
+        "VIRTUAL_ENV": str(tmp_path / "poison-venv"),
+        "PYTHONPATH": str(tmp_path / "poison-pypath"),
+        "PYTHONSTARTUP": str(tmp_path / "poison-startup.py"),
+        "TACH_CACHE_DIR": str(tmp_path / "poison-tach-cache"),
+        "GIT_DIR": str(tmp_path / "poison-git"),
+        "GIT_INDEX_FILE": str(tmp_path / "poison-index"),
+    }
+    res = await _run_proc([sys.executable, "-c", probe], cwd=REPO_ROOT, extra_env=poisoned)
+    assert res.returncode == 0, res.stderr
+    sanitized: dict[str, str] = json.loads(res.stdout)
+    assert sanitized.get("NO_COLOR") == "1"
+    for key in poisoned:
+        assert key not in sanitized
 
 
 # ----------------------------------------- tach rule & control enforcement ---
@@ -602,6 +689,18 @@ def test_positive_controls_do_not_mutate_src(tmp_path: Path) -> None:
             "ignore_type_checking_imports = false",
             "ignore_type_checking_imports = true",
             ("TYPE_CHECKING",),
+        ),
+        (
+            "exclude-single-src-file",
+            '"scripts/"]',
+            '"scripts/", "src/transect_firth/__main__.py"]',
+            ("src/transect_firth/__main__.py", "__main__ isolation control"),
+        ),
+        (
+            "main-allows-core",
+            'depends_on = ["transect_firth.cli"]',
+            'depends_on = ["transect_firth.cli", "transect_firth"]',
+            ("__main__ isolation control",),
         ),
         (
             "remove-interfaces",
@@ -825,3 +924,213 @@ async def test_boundaries_prek_hook_fires_on_python_tach_toml_and_pyproject_comm
         expect_ok=True,
         status_pattern=r"tach module boundaries\.+\(no files to check\)Skipped",
     )
+
+
+@pytest.mark.anyio
+async def test_boundaries_hook_ignores_untracked_src_drafts_and_catches_full_check(
+    tmp_path: Path,
+) -> None:
+    """Untracked broken drafts in `src/` do not block commit/`just lint`, but fail full check."""
+    repo = await _init_commit_hook_repo(tmp_path / "draft-isolation-repo")
+    just_bin = _just_bin()
+    path_env = {"PATH": f"{Path(just_bin).parent}{os.pathsep}{_clean_env()['PATH']}"}
+
+    # Write an untracked WIP draft under `src/` with BOTH a layer violation and undeclared import.
+    draft_path = repo / "src" / "transect_firth" / "wip_untracked.py"
+    await anyio.Path(draft_path).write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Untracked draft with boundary and external violations."""\n\n'
+        "import requests\n\n"
+        "from transect_firth.cli import build_parser\n\n"
+        "USED: tuple[object, ...] = (requests, build_parser)\n",
+        encoding="utf-8",
+    )
+
+    # 1. Committing a clean staged Python file succeeds (staged scope ignores untracked drafts).
+    await _assert_commit_boundaries_hook(
+        repo,
+        "src/transect_firth/clean_mod.py",
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Clean staged module."""\n\n'
+        "VALUE: int = 1\n",
+        "clean commit with untracked draft",
+        path_env,
+        expect_ok=True,
+        status_pattern=r"tach module boundaries\.+Passed",
+    )
+
+    # 2. `just lint` (tracked scope) also passes while the untracked draft stays on disk.
+    lint_res = await _run_proc(
+        [just_bin, "lint"],
+        cwd=repo,
+        extra_env={**path_env, "UV_OFFLINE": "1"},
+    )
+    assert lint_res.returncode == 0, lint_res.stdout + lint_res.stderr
+
+    # 3. Full `just boundaries` catches the untracked violating file under `src/`.
+    full_res = await _run_proc(
+        [just_bin, "boundaries"],
+        cwd=repo,
+        extra_env={**path_env, "UV_OFFLINE": "1"},
+    )
+    full_out = full_res.stdout + full_res.stderr
+    assert full_res.returncode != 0
+    assert "wip_untracked.py" in full_out
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("index_flag", ["--assume-unchanged", "--skip-worktree"])
+async def test_boundaries_hook_blocks_staged_index_violations_behind_index_flags(
+    tmp_path: Path,
+    index_flag: str,
+) -> None:
+    """Violating index blobs hidden by `--assume-unchanged`/`--skip-worktree` fail commits."""
+    repo = await _init_commit_hook_repo(tmp_path / f"idx-{index_flag.lstrip('-')}")
+    git_bin = _require_bin("git")
+    path_env = {"PATH": f"{Path(_just_bin()).parent}{os.pathsep}{_clean_env()['PATH']}"}
+
+    bad_mod = repo / "src" / "transect_firth" / "flagged_violation.py"
+    await anyio.Path(bad_mod).write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Index blob importing entrypoint from core."""\n\n'
+        "from transect_firth.cli import build_parser\n\n"
+        "USED: object = build_parser\n",
+        encoding="utf-8",
+    )
+    add_res = await _run_proc(
+        [git_bin, "add", "src/transect_firth/flagged_violation.py"], cwd=repo
+    )
+    assert add_res.returncode == 0, add_res.stderr
+    flag_res = await _run_proc(
+        [git_bin, "update-index", index_flag, "src/transect_firth/flagged_violation.py"],
+        cwd=repo,
+    )
+    assert flag_res.returncode == 0, flag_res.stderr
+
+    # Overwrite working tree with clean code; index still holds the violating blob.
+    await anyio.Path(bad_mod).write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Clean on disk only."""\n\n'
+        "OK: int = 1\n",
+        encoding="utf-8",
+    )
+    commit_res = await _run_proc(
+        [git_bin, "commit", "-m", "attempt flagged boundary bypass"],
+        cwd=repo,
+        extra_env=path_env,
+    )
+    output = commit_res.stdout + commit_res.stderr
+    assert commit_res.returncode != 0
+    assert re.search(r"tach module boundaries\.+Failed", output), output
+    assert "Layer 'core' ('transect_firth') is lower than layer 'entrypoint'" in output
+
+
+@pytest.mark.anyio
+async def test_boundaries_staged_scope_respects_git_index_file(tmp_path: Path) -> None:
+    """`scripts/check_boundaries.py` reads blobs from an alternate `GIT_INDEX_FILE`."""
+    repo = await _init_commit_hook_repo(tmp_path / "alt-index-repo")
+    git_bin = _require_bin("git")
+    alt_index = tmp_path / "custom.index"
+    shutil.copyfile(repo / ".git" / "index", alt_index)
+
+    target = repo / "src" / "transect_firth" / "only_in_alt_index.py"
+    await anyio.Path(target).write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Alternate index violation."""\n\n'
+        "import requests\n\n"
+        "USED: object = requests\n",
+        encoding="utf-8",
+    )
+    add_res = await _run_proc(
+        [git_bin, "add", "src/transect_firth/only_in_alt_index.py"],
+        cwd=repo,
+        extra_env={"GIT_INDEX_FILE": str(alt_index)},
+    )
+    assert add_res.returncode == 0, add_res.stderr
+    await anyio.Path(target).unlink()
+
+    # Default index is clean under `--scope staged`; alternate `GIT_INDEX_FILE` fails.
+    default_res = await _run_proc(
+        [sys.executable, str(repo / "scripts" / "check_boundaries.py"), "--scope", "staged"],
+        cwd=repo,
+    )
+    assert default_res.returncode == 0, default_res.stdout + default_res.stderr
+
+    alt_res = await _run_proc(
+        [sys.executable, str(repo / "scripts" / "check_boundaries.py")],
+        cwd=repo,
+        extra_env={"GIT_INDEX_FILE": str(alt_index), "TRANSECT_FIRTH_HOOK_SCOPE": "staged"},
+    )
+    alt_out = alt_res.stdout + alt_res.stderr
+    assert alt_res.returncode != 0
+    assert "Dependency 'requests' is not declared" in alt_out
+
+
+@pytest.mark.anyio
+async def test_boundaries_hook_blocks_stray_config_and_requirements_commits(
+    tmp_path: Path,
+) -> None:
+    """Committing stray `tach.yml` or `requirements.txt` triggers and fails `boundaries`."""
+    repo = await _init_commit_hook_repo(tmp_path / "stray-hook-repo")
+    git_bin = _require_bin("git")
+    path_env = {"PATH": f"{Path(_just_bin()).parent}{os.pathsep}{_clean_env()['PATH']}"}
+
+    for stray_rel, content in (
+        ("tach.yml", "modules: []\n"),
+        ("requirements.txt", "requests>=2.0\n"),
+    ):
+        await _assert_commit_boundaries_hook(
+            repo,
+            stray_rel,
+            content,
+            f"attempt stray {stray_rel}",
+            path_env,
+            expect_ok=False,
+            status_pattern=r"tach module boundaries\.+Failed",
+            detail_substring=stray_rel,
+        )
+        reset_res = await _run_proc([git_bin, "rm", "-f", "--cached", stray_rel], cwd=repo)
+        assert reset_res.returncode == 0, reset_res.stderr
+        await anyio.Path(repo / stray_rel).unlink()
+
+
+@pytest.mark.anyio
+async def test_tach_pytest_plugin_is_disabled_and_never_creates_dot_tach() -> None:
+    """`pytest.ini` disables `tach`'s auto-loaded pytest11 plugin via `-p no:tach`."""
+    pytest_ini = (REPO_ROOT / "pytest.ini").read_text(encoding="utf-8")
+    assert "-p no:tach" in pytest_ini
+
+    trace_proc = await anyio.run_process(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--trace-config",
+            "--collect-only",
+            "tests/test_async.py",
+        ],
+        cwd=REPO_ROOT,
+        check=False,
+    )
+    trace_out = trace_proc.stdout.decode("utf-8", errors="replace")
+    assert trace_proc.returncode == 0, trace_out + trace_proc.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert "tach-" not in trace_out
+    assert "[Tach]" not in trace_out
+
+    tach_opt_proc = await anyio.run_process(
+        [sys.executable, "-m", "pytest", "--tach", "tests/test_async.py"],
+        cwd=REPO_ROOT,
+        check=False,
+    )
+    assert tach_opt_proc.returncode == _PYTEST_USAGE_ERROR
+    assert "unrecognized arguments: --tach" in tach_opt_proc.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert not (REPO_ROOT / ".tach").exists()

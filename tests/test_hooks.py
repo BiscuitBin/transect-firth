@@ -465,7 +465,10 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     assert "--ignore-gitleaks-allow" in text
     assert r"files: ^(.*\.pyi?|ruff\.toml|scripts/ruff\.toml)$" in text
     assert r"files: ^(.*\.pyi?|mypy\.ini)$" in text
-    assert r"files: ^(.*\.pyi?|tach\.toml|pyproject\.toml)$" in text
+    assert (
+        r"files: ^(.*\.py[iw]?|(.*/)?(tach(\.domain)?\.(toml|ya?ml)|"
+        r"\.tach\.toml|pyproject\.toml|requirements[^/]*\.txt))$"
+    ) in text
     assert r"files: ^\.github/workflows/.*\.ya?ml$" in text
 
     # gitleaks must not filter to `types: [text]` (NUL-byte files must still be scanned).

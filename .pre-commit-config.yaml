@@ -86,7 +86,7 @@ repos:
         entry: just boundaries
         language: system
         pass_filenames: false
-        files: ^(.*\.pyi?|tach\.toml|pyproject\.toml)$
+        files: ^(.*\.py[iw]?|(.*/)?(tach(\.domain)?\.(toml|ya?ml)|\.tach\.toml|pyproject\.toml|requirements[^/]*\.txt))$
 
       - id: toml-check
         name: taplo format and lint

@@ -93,8 +93,6 @@ py-typecheck-hook:
 
 # Run tach module boundaries, external dependency checks, and positive controls offline.
 boundaries:
-    uv run --frozen --offline tach check
-    uv run --frozen --offline tach check-external
     uv run --frozen --offline python scripts/check_boundaries.py
 
 # Check TOML formatting and lint rules offline without honoring document schemas.
