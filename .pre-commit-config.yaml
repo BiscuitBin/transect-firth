@@ -81,6 +81,13 @@ repos:
         pass_filenames: false
         files: ^(.*\.pyi?|mypy\.ini)$
 
+      - id: boundaries
+        name: tach module boundaries
+        entry: just boundaries
+        language: system
+        pass_filenames: false
+        files: ^(.*\.pyi?|tach\.toml|pyproject\.toml)$
+
       - id: toml-check
         name: taplo format and lint
         entry: just toml-check

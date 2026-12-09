@@ -57,6 +57,7 @@ REQUIRED_REPORT_HOOK_IDS = (
     "check-yaml",
     "py-lint",
     "py-typecheck",
+    "boundaries",
     "toml-check",
     "spec-gate",
     "editorconfig-checker",
@@ -271,6 +272,7 @@ async def _init_full_repo_for_gate(repo: Path) -> Path:
         "pyproject.toml",
         "pytest.ini",
         "ruff.toml",
+        "tach.toml",
         "taplo.toml",
         "uv.lock",
     ):
@@ -463,6 +465,7 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     assert "--ignore-gitleaks-allow" in text
     assert r"files: ^(.*\.pyi?|ruff\.toml|scripts/ruff\.toml)$" in text
     assert r"files: ^(.*\.pyi?|mypy\.ini)$" in text
+    assert r"files: ^(.*\.pyi?|tach\.toml|pyproject\.toml)$" in text
     assert r"files: ^\.github/workflows/.*\.ya?ml$" in text
 
     # gitleaks must not filter to `types: [text]` (NUL-byte files must still be scanned).
@@ -474,6 +477,7 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     assert text.index("id: detect-private-key") < text.index("id: staged-secret-scan")
     assert text.index("id: staged-secret-scan") < text.index("id: check-added-large-files")
     assert text.index("id: staged-secret-scan") < text.index("id: py-lint")
+    assert text.index("id: staged-secret-scan") < text.index("id: boundaries")
     assert text.index("id: staged-secret-scan") < text.index("id: spec-gate")
     assert text.index("id: staged-secret-scan") < text.index("id: typos")
     assert text.index("id: verify-lychee") < text.index("id: lychee")

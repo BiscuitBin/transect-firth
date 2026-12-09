@@ -1,6 +1,6 @@
 # 07: Module boundaries with tach
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 **Blocked by:** 01 (Installable receiver package behind one green check), 05 (Commit hooks and text hygiene)
 

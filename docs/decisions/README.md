@@ -44,6 +44,7 @@ Add each new record to the index below.
 | [0008](0008-commit-hooks-and-text-hygiene.md) | Accepted | Commit hooks, secret scanning (`gitleaks` over `ripsecrets`), `taplo`, and text hygiene |
 | [0009](0009-vulnerability-audit-and-renovate.md) | Accepted | Vulnerability audit (`just audit`, non-required workflow) and Renovate dependency updates |
 | [0010](0010-allium-spec-gate.md) | Accepted | Allium specifications and the `alliumpy` spec gate |
+| [0011](0011-module-boundaries-with-tach.md) | Accepted | Module boundaries and layers with `tach` |
 
 ### Planned records (owned by other tickets)
 
@@ -51,7 +52,6 @@ Other bootstrap and spike tickets author and number these records when they land
 
 | Owner | Status when opened | Planned decision record |
 | --- | --- | --- |
-| Bootstrap 07 | Accepted | Module boundaries and layers with `tach` |
 | Bootstrap 13 | Accepted | Container image (`wolfi-base`, Python version, non-root user, wheel-based multi-stage build) |
 | Bootstrap 14 | Accepted | Release targets (GHCR for the image, GitHub release for distributions, no PyPI) |
 | Receiver spike 01 | Proposed | Embeddable or host-managed S3-compatible object store for uploads |

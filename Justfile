@@ -91,6 +91,12 @@ py-lint-hook:
 py-typecheck-hook:
     uv run --frozen python scripts/check_hook_scope.py py-typecheck
 
+# Run tach module boundaries, external dependency checks, and positive controls offline.
+boundaries:
+    uv run --frozen --offline tach check
+    uv run --frozen --offline tach check-external
+    uv run --frozen --offline python scripts/check_boundaries.py
+
 # Check TOML formatting and lint rules offline without honoring document schemas.
 toml-check:
     uv run --frozen python scripts/check_toml.py
@@ -151,6 +157,7 @@ check:
         lock-check \
         py-lint \
         py-typecheck \
+        boundaries \
         toml-check \
         spec-gate \
         lint \
