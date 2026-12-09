@@ -72,6 +72,22 @@ runs:
       shell: bash
       run: just initialize
 
+    # Assert `.venv/bin/python` matches the requested major.minor version so a
+    # misconfigured UV_PYTHON override cannot silently run the wrong interpreter.
+    - name: Verify Python version
+      if: inputs.initialize == 'true'
+      shell: bash
+      env:
+        REQUESTED_PYTHON: ${{ inputs.python-version }}
+      run: |
+        set -euo pipefail
+        actual=$(.venv/bin/python -I -S -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+        printf 'Selected Python: %s (requested: %s)\n' "$actual" "$REQUESTED_PYTHON"
+        if [ "$actual" != "$REQUESTED_PYTHON" ]; then
+          printf 'setup: expected Python %s, got %s\n' "$REQUESTED_PYTHON" "$actual" >&2
+          exit 1
+        fi
+
     # Save prek's cache immediately after `just initialize` if it was populated
     # and was not already an exact cache hit. Saving here (rather than in a
     # post-job hook) keeps hook environments warm even when a subsequent

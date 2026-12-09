@@ -108,6 +108,7 @@ jobs:
     steps:
       - name: Fail unless every needed job succeeded
         if: always()
+        shell: bash
         env:
           NEEDED_RESULTS: ${{ join(needs.*.result, ' ') }}
           HAS_NON_SUCCESS: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
