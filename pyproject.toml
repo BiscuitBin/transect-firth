@@ -33,6 +33,7 @@ Repository = "https://github.com/BiscuitBin/transect-firth"
 dev = [
   "anyio==4.16.0",
   "mypy==2.4.1",
+  "prek==0.6.1",
   "pytest==9.2.0",
   "ruamel.yaml==0.19.1",
   "ruff==0.17.6",
@@ -48,13 +49,5 @@ packages = ["src/transect_firth"]
 
 [tool.hatch.build.targets.sdist]
 # Explicit allowlist so tickets, CI config, fixtures, and scratch files never enter the sdist.
-only-include = [
-  "LICENSE",
-  "README.md",
-  "pyproject.toml",
-  "src/transect_firth",
-  "tests",
-]
-exclude = [
-  "tests/fixtures/",
-]
+only-include = ["LICENSE", "README.md", "pyproject.toml", "src/transect_firth", "tests"]
+exclude = ["tests/fixtures/"]

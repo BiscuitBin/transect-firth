@@ -1,0 +1,13 @@
+# Every TOML file in the repo; uv.lock is not *.toml, and is checked by `just lock-check`.
+include = ["**/*.toml"]
+# Environments, build output and scratch files have other owners; fixtures are input data.
+exclude = [".venv/**", "ai_tmp/**", "build/**", "dist/**", "tests/fixtures/**"]
+
+[formatting]
+# Match ruff's line length and use compact two-space nesting.
+column_width = 99
+indent_string = "  "
+# Stable small diffs: no padding churn, and keep explanatory key and array order.
+align_entries = false
+reorder_keys = false
+reorder_arrays = false

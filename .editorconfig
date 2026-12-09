@@ -1,0 +1,35 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 2
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+# Justfile recipes conventionally use 4-space indentation.
+[Justfile]
+indent_size = 4
+
+# Canonical Apache-2.0 text uses its own indentation.
+[LICENSE]
+indent_size = unset
+
+# Make requires tab indentation for recipe lines.
+[Makefile]
+indent_style = tab
+indent_size = unset
+
+# Allium specifications use their own layout.
+[*.allium]
+indent_size = unset
+
+# List continuations, fenced blocks, and two-space hard line breaks vary.
+[*.md]
+indent_size = unset
+trim_trailing_whitespace = false
+
+# PEP 8 and ruff use 4-space indentation for Python sources.
+[*.{py,pyi}]
+indent_size = 4

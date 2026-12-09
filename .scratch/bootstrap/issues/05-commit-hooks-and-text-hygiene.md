@@ -1,6 +1,6 @@
 # 05: Commit hooks and text hygiene
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** 01 (Installable receiver package behind one green check)
 
@@ -10,12 +10,12 @@
 
 ## Hooks
 
-- [ ] prek runs the hooks. It is an exact-pinned dev dependency (0.6.1 checked 2026-12-08, re-verify at pickup), and every third-party hook is pinned to a 40-character commit SHA with a `# vX.Y.Z` comment
-- [ ] There are two configs:
+- [x] prek runs the hooks. It is an exact-pinned dev dependency (0.6.1 checked 2026-12-08, re-verify at pickup), and every third-party hook is pinned to a 40-character commit SHA with a `# vX.Y.Z` comment
+- [x] There are two configs:
   - `.pre-commit-config.yaml` only reports.
   - `.pre-commit-fix.yaml` holds the repairs. It is never installed as a hook and runs only through `just fix`, twice, after `just format`. Its repairs are end-of-file-fixer, mixed-line-ending `--fix=lf`, trailing-whitespace `--markdown-linebreak-ext=md`, and markdownlint-cli2 `--fix`. `just fix` also runs `taplo format`.
-- [ ] The report-only config sets `fail_fast: true` and runs gitleaks first, so a hook that prints source (ruff, mypy, typos) never runs on a staged secret. pachinko_client's worked ticket added this
-- [ ] The report-only config excludes `.git/`, `.venv/`, `ai_tmp/`, `build/`, `dist/` and `uv.lock`. It runs:
+- [x] The report-only config sets `fail_fast: true` and runs gitleaks first, so a hook that prints source (ruff, mypy, typos) never runs on a staged secret. pachinko_client's worked ticket added this
+- [x] The report-only config excludes `.git/`, `.venv/`, `ai_tmp/`, `build/`, `dist/` and `uv.lock`. It runs:
   - gitleaks through `gitleaks dir --redact`, called once per file prek passes, failing if any call fails. pachinko_client found that gitleaks 8.30.1 honours a path only when given exactly one, and with several scans the whole directory, ignored and unstaged files included; not re-checked here;
   - local `py-lint` and `py-typecheck` hooks that call `just`, with `pass_filenames: false`, limited to Python files, `ruff.toml`, `scripts/ruff.toml` and `mypy.ini`;
   - builtins: check-added-large-files `--maxkb=768 --enforce-all`, check-case-conflict, check-executables-have-shebangs, check-json, check-jsonc, check-merge-conflict `--assume-in-merge`, check-shebang-scripts-are-executable, check-toml, check-yaml, detect-private-key;
@@ -26,13 +26,13 @@
   - shellcheck (shellcheck-py);
   - actionlint, limited to `^\.github/workflows/.*\.ya?ml$`;
   - taplo, through a local `toml-check` hook that calls `just toml-check` with `pass_filenames: false`. The recipe runs `taplo format --check` and `taplo lint --no-schema` over every TOML file the config includes. `--no-schema` stops a schema directive in a TOML file from fetching anything.
-- [ ] A decision record explains why gitleaks and not ripsecrets: upstream ripsecrets prints the secret it found and has no redaction option. If gitleaks can't redact either, choose another scanner and record why
-- [ ] If the decisions folder doesn't exist yet (ticket 03 owns its index), create it with the short Status, Context, Decision, Consequences format, and add this ticket's record so 03 can index it
-- [ ] taplo is pinned and available offline after `just initialize`. Choose between the PyPI `taplo` wheel and the newest CLI release on GitHub, pin it, and say which in the toolchain decision record
-- [ ] `just lint` runs prek over all files and is part of `just check`
-- [ ] `just initialize` prepares every hook environment (including lychee's), so `just check` stays offline
-- [ ] Commits from the primary checkout and from a secondary worktree both run the hooks, and deleting a worktree doesn't break commits elsewhere. smolquint's hook installer sets `--hook-command "env -u VIRTUAL_ENV uv run --frozen --offline --no-sync prek"`
-- [ ] The existing tickets pass the text hooks
+- [x] A decision record explains why gitleaks and not ripsecrets: upstream ripsecrets prints the secret it found and has no redaction option. If gitleaks can't redact either, choose another scanner and record why
+- [x] If the decisions folder doesn't exist yet (ticket 03 owns its index), create it with the short Status, Context, Decision, Consequences format, and add this ticket's record so 03 can index it
+- [x] taplo is pinned and available offline after `just initialize`. Choose between the PyPI `taplo` wheel and the newest CLI release on GitHub, pin it, and say which in the toolchain decision record
+- [x] `just lint` runs prek over all files and is part of `just check`
+- [x] `just initialize` prepares every hook environment (including lychee's), so `just check` stays offline
+- [x] Commits from the primary checkout and from a secondary worktree both run the hooks, and deleting a worktree doesn't break commits elsewhere. smolquint's hook installer sets `--hook-command "env -u VIRTUAL_ENV uv run --frozen --offline --no-sync prek"`
+- [x] The existing tickets pass the text hooks
 
 ## Text-tool configs (state these exactly)
 
@@ -97,12 +97,12 @@ reorder_keys = false
 reorder_arrays = false
 ```
 
-- [ ] The configs above are in place. Any word added to typos, and any extra exclude, carries a reason comment
-- [ ] Checked 2026-12-08: typos reports real identifiers in these tickets: ruff's flake8-copyright prefix and its rule code, and `spawnve`, an `os` function in ticket 02's ban table. Allowing `CPY`, `CPY001` and `spawnve` under `[default.extend-identifiers]` clears them; each needs its reason comment, as in pachinko_client's worked `_typos.toml`. Add any others the code brings the same way
-- [ ] `ruff.toml` and `scripts/ruff.toml` pass `taplo format --check`. If taplo moves the aligned reason comments in ticket 01's `ignore` and `per-file-ignores` arrays, keep taplo's layout and the comments' words
+- [x] The configs above are in place. Any word added to typos, and any extra exclude, carries a reason comment
+- [x] Checked 2026-12-08: typos reports real identifiers in these tickets: ruff's flake8-copyright prefix and its rule code, and `spawnve`, an `os` function in ticket 02's ban table. Allowing `CPY`, `CPY001` and `spawnve` under `[default.extend-identifiers]` clears them; each needs its reason comment, as in pachinko_client's worked `_typos.toml`. Add any others the code brings the same way
+- [x] `ruff.toml` and `scripts/ruff.toml` pass `taplo format --check`. If taplo moves the aligned reason comments in ticket 01's `ignore` and `per-file-ignores` arrays, keep taplo's layout and the comments' words
 
 ## Before hand-back
 
-- [ ] Rebase onto the current `main`. Resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, `scripts/ruff.toml`, `tach.toml`, the hook configs, the check sequence) by keeping every gate already on `main`, then re-run `just check`
-- [ ] Request two adversarial reviews of the branch against `main`: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Fix or rebut each finding, and list each with its verdict and its reviewer
-- [ ] The hand-back shows a commit blocked by a lint error, one blocked by a fake secret with the secret not printed (with several files staged and an ignored file holding another fake secret that must not be reported), and one blocked by a badly formatted TOML file
+- [x] Rebase onto the current `main`. Resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, `scripts/ruff.toml`, `tach.toml`, the hook configs, the check sequence) by keeping every gate already on `main`, then re-run `just check`
+- [x] Request two adversarial reviews of the branch against `main`: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Fix or rebut each finding, and list each with its verdict and its reviewer
+- [x] The hand-back shows a commit blocked by a lint error, one blocked by a fake secret with the secret not printed (with several files staged and an ignored file holding another fake secret that must not be reported), and one blocked by a badly formatted TOML file
