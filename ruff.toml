@@ -1,0 +1,45 @@
+# Match the package's minimum supported Python, rather than the tooling interpreter.
+target-version = "py314"
+line-length = 99
+src = ["src", "tests"]
+
+[lint]
+# Linter preview, at the maintainer's request: ALL also selects rules ruff has not stabilised.
+# ruff is exact-pinned, so a preview rule changes only in a reviewed update. The formatter's
+# preview stays off.
+preview = true
+# Check every rule so new Python code cannot silently escape a rule family.
+select = ["ALL"]
+# Rule names, not codes: preview's rule-codes-in-selectors (RUF201) requires them.
+ignore = [
+  "missing-trailing-comma",                    # COM812: conflicts with the formatter's commas.
+  "single-line-implicit-string-concatenation", # ISC001: conflicts with the formatter's strings.
+]
+
+[lint.pydocstyle]
+# Google convention chooses compatible docstring spacing and summary rules.
+convention = "google"
+
+[lint.flake8-copyright]
+# missing-copyright-notice (CPY001) stays on: every Python file opens with the project's notice.
+# Anchored at the start of the file (after an optional shebang), with the holder spelled out.
+notice-rgx = "\\A(#!.*\\n)?# Copyright \\d{4}(-\\d{4})? Steven Cutting\\n# SPDX-License-Identifier: Apache-2\\.0\\n"
+
+[lint.flake8-tidy-imports]
+# Absolute imports only, so a module reads the same wherever it is moved.
+ban-relative-imports = "all"
+
+[lint.per-file-ignores]
+"tests/**" = [
+  "assert",                     # S101: assertions are how pytest states the contract.
+  "implicit-namespace-package", # INP001: tests are discovered without an importable package.
+]
+"scripts/**" = [
+  "implicit-namespace-package",   # INP001: repository scripts are standalone, not a package.
+  "suspicious-subprocess-import", # S404: scripts run git; the only place subprocess is allowed.
+]
+
+# Formatter settings keep their defaults, except the file set. ruff also formats Python blocks
+# inside Markdown; those are quotations, and `just format` must never rewrite prose or tickets.
+[format]
+exclude = ["*.md"]

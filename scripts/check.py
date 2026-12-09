@@ -1,0 +1,314 @@
+# Copyright 2026 Steven Cutting
+# SPDX-License-Identifier: Apache-2.0
+"""Run gate recipes in order, stopping at the first failure or worktree change."""
+
+import argparse
+import hashlib
+import os
+import platform
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class WorktreeSnapshot:
+    """Content-addressed snapshot of a git worktree, its index, and HEAD."""
+
+    head: tuple[str, str]
+    index: tuple[bytes, bytes, tuple[tuple[bytes, bytes], ...]]
+    files: dict[str, tuple[str, ...]]
+
+
+def _extract_index_flags(debug_stdout: bytes) -> tuple[tuple[bytes, bytes], ...]:
+    """Extract `(path, flags)` pairs from `git ls-files -z --debug` output.
+
+    Returns:
+        Ordered tuple of `(raw_path, raw_flags)` pairs from the git index.
+
+    Raises:
+        RuntimeError: If `git ls-files --debug` output is malformed.
+    """
+    if not debug_stdout:
+        return ()
+    entries: list[tuple[bytes, bytes]] = []
+    pos = 0
+    total = len(debug_stdout)
+    while pos < total:
+        nul = debug_stdout.find(b"\x00", pos)
+        if nul == -1:
+            msg = "check: unexpected git ls-files --debug output (missing NUL)"
+            raise RuntimeError(msg)
+        path = debug_stdout[pos:nul]
+        flags_marker = debug_stdout.find(b"\tflags: ", nul + 1)
+        if flags_marker == -1:
+            msg = "check: unexpected git ls-files --debug output (missing flags)"
+            raise RuntimeError(msg)
+        line_end = debug_stdout.find(b"\n", flags_marker)
+        if line_end == -1:
+            line_end = total
+        flags = debug_stdout[flags_marker + len(b"\tflags: ") : line_end]
+        entries.append((path, flags))
+        pos = line_end + 1
+    return tuple(entries)
+
+
+def _require_executable(name: str) -> str:
+    """Resolve an executable path on PATH.
+
+    Returns:
+        Absolute path to the requested executable.
+
+    Raises:
+        RuntimeError: If the executable cannot be found.
+    """
+    resolved = shutil.which(name)
+    if resolved is None:
+        msg = f"check: executable not found: {name}"
+        raise RuntimeError(msg)
+    return resolved
+
+
+def _run_git(git_bin: str, cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Run a git command without invoking a shell.
+
+    Returns:
+        Completed process capturing raw stdout and stderr bytes.
+    """
+    return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved git executable, fixed args, no shell
+        [git_bin, *args],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _repo_root(git_bin: str, cwd: Path) -> Path:
+    """Find the top-level directory of the current git worktree.
+
+    Returns:
+        Absolute path to the worktree root.
+
+    Raises:
+        RuntimeError: If `cwd` is not inside a git worktree.
+    """
+    result = _run_git(git_bin, cwd, "rev-parse", "--show-toplevel")
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"check: not inside a git worktree: {detail}"
+        raise RuntimeError(msg)
+    return Path(os.fsdecode(result.stdout.rstrip(b"\r\n")))
+
+
+def _snapshot_head(git_bin: str, repo_root: Path) -> tuple[str, str]:
+    """Capture current HEAD commit hash and symbolic ref, handling unborn or detached HEAD.
+
+    Returns:
+        Tuple of `(commit_oid_or_unborn, symbolic_ref_or_detached)`.
+    """
+    commit = _run_git(git_bin, repo_root, "rev-parse", "--verify", "HEAD")
+    commit_oid = (
+        commit.stdout.decode("utf-8", errors="replace").strip()
+        if commit.returncode == 0
+        else "<unborn>"
+    )
+    symref = _run_git(git_bin, repo_root, "symbolic-ref", "-q", "HEAD")
+    ref_name = (
+        symref.stdout.decode("utf-8", errors="replace").strip()
+        if symref.returncode == 0
+        else "<detached>"
+    )
+    return (commit_oid, ref_name)
+
+
+def _fingerprint_path(path: Path) -> tuple[str, ...]:
+    """Compute a content- and metadata-sensitive fingerprint for one worktree path.
+
+    Returns:
+        Tuple encoding entry kind, permissions, and content hash or symlink target.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError, NotADirectoryError:
+        return ("missing",)
+
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        return ("symlink", str(path.readlink()))
+    if stat.S_ISDIR(mode):
+        return ("dir",)
+    if stat.S_ISREG(mode):
+        with path.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        return ("file", f"{stat.S_IMODE(mode):o}", digest)
+    return ("other", f"{mode:o}")
+
+
+def _snapshot_worktree(git_bin: str, repo_root: Path) -> WorktreeSnapshot:
+    """Snapshot HEAD, the git index (including flags), and tracked/non-repo-ignored files.
+
+    Returns:
+        Immutable snapshot of HEAD, index entries/flags, and fingerprinted paths.
+
+    Raises:
+        RuntimeError: If any git inspection command fails.
+    """
+    head = _snapshot_head(git_bin, repo_root)
+
+    index_proc = _run_git(git_bin, repo_root, "ls-files", "-z", "--stage")
+    if index_proc.returncode != 0:
+        detail = index_proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"check: failed to read git index: {detail}"
+        raise RuntimeError(msg)
+
+    verbose_proc = _run_git(git_bin, repo_root, "ls-files", "-z", "-v")
+    if verbose_proc.returncode != 0:
+        detail = verbose_proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"check: failed to read git index status flags: {detail}"
+        raise RuntimeError(msg)
+
+    debug_proc = _run_git(git_bin, repo_root, "ls-files", "-z", "--debug")
+    if debug_proc.returncode != 0:
+        detail = debug_proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"check: failed to read git index debug flags: {detail}"
+        raise RuntimeError(msg)
+
+    # Honour only repository-controlled .gitignore files, never core.excludesFile or
+    # .git/info/exclude, so undeclared outputs cannot slip past machine-local rules.
+    files_proc = _run_git(
+        git_bin,
+        repo_root,
+        "-c",
+        f"core.excludesFile={os.devnull}",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-per-directory=.gitignore",
+    )
+    if files_proc.returncode != 0:
+        detail = files_proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"check: failed to list worktree files: {detail}"
+        raise RuntimeError(msg)
+
+    rel_paths = sorted({os.fsdecode(entry) for entry in files_proc.stdout.split(b"\x00") if entry})
+    files = {rel: _fingerprint_path(repo_root / rel) for rel in rel_paths}
+    index = (
+        index_proc.stdout,
+        verbose_proc.stdout,
+        _extract_index_flags(debug_proc.stdout),
+    )
+    return WorktreeSnapshot(head=head, index=index, files=files)
+
+
+def _diff_snapshots(before: WorktreeSnapshot, after: WorktreeSnapshot) -> list[str]:
+    """Describe any differences between two worktree snapshots.
+
+    Returns:
+        Human-readable list of detected changes; empty when snapshots match.
+    """
+    changes: list[str] = []
+    if before.head != after.head:
+        changes.append(f"HEAD changed: {before.head!r} -> {after.head!r}")
+    if before.index != after.index:
+        changes.append("git index changed")
+
+    before_paths = set(before.files)
+    after_paths = set(after.files)
+
+    changes.extend(f"added: {path}" for path in sorted(after_paths - before_paths))
+    changes.extend(f"removed: {path}" for path in sorted(before_paths - after_paths))
+    changes.extend(
+        f"modified: {path}"
+        for path in sorted(before_paths & after_paths)
+        if before.files[path] != after.files[path]
+    )
+    return changes
+
+
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run just gate recipes offline and fail if any step fails or mutates git.",
+    )
+    parser.add_argument(
+        "--just",
+        default="just",
+        help="Path to the just executable to invoke for each step.",
+    )
+    parser.add_argument(
+        "steps",
+        nargs="+",
+        help="Just recipes to execute in order.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run each requested just recipe offline and verify the worktree stays unchanged.
+
+    Returns:
+        Zero if every step passes cleanly, or a non-zero exit status on failure.
+    """
+    args = _parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        git_bin = _require_executable("git")
+        just_bin = _require_executable(args.just)
+        repo_root = _repo_root(git_bin, Path.cwd())
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 2
+
+    sys.stdout.write(f"Python {platform.python_version()}\n")
+    sys.stdout.flush()
+
+    env = os.environ.copy()
+    env.pop("VIRTUAL_ENV", None)
+    env["UV_PROJECT_ENVIRONMENT"] = str(repo_root / ".venv")
+    env["UV_OFFLINE"] = "1"
+
+    try:
+        baseline = _snapshot_worktree(git_bin, repo_root)
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 2
+
+    for step in args.steps:
+        sys.stdout.write(f"==> just {step}\n")
+        sys.stdout.flush()
+
+        proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved just executable, recipe arg, no shell
+            [just_bin, step],
+            cwd=repo_root,
+            env=env,
+            check=False,
+        )
+        try:
+            after = _snapshot_worktree(git_bin, repo_root)
+        except RuntimeError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 2
+        changes = _diff_snapshots(baseline, after)
+
+        if proc.returncode != 0:
+            sys.stderr.write(f"check: step '{step}' failed with exit code {proc.returncode}\n")
+            if changes:
+                sys.stderr.write(f"check: step '{step}' also changed the worktree:\n")
+                for line in changes:
+                    sys.stderr.write(f"  {line}\n")
+            return proc.returncode
+
+        if changes:
+            sys.stderr.write(f"check: step '{step}' changed the worktree:\n")
+            for line in changes:
+                sys.stderr.write(f"  {line}\n")
+            return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
