@@ -41,6 +41,7 @@ Add each new record to the index below.
 | [0005](0005-httpx2-over-httpx.md) | Accepted | Use `httpx2` instead of `httpx` |
 | [0006](0006-structured-concurrency.md) | Accepted | Structured concurrency (`anyio` task groups, threads, processes, cancel scopes) |
 | [0007](0007-test-doubles-and-monkeypatching.md) | Accepted | Test doubles and monkeypatching (no mocks; `httpx2` transports; hand-written fakes; `# monkeypatch:` marker) |
+| [0008](0008-commit-hooks-and-text-hygiene.md) | Accepted | Commit hooks, secret scanning (`gitleaks` over `ripsecrets`), `taplo`, and text hygiene |
 
 ### Planned records (owned by other tickets)
 
@@ -48,7 +49,6 @@ Other bootstrap and spike tickets author and number these records when they land
 
 | Owner | Status when opened | Planned decision record |
 | --- | --- | --- |
-| Bootstrap 05 | Accepted | Secrets scanner (`gitleaks` over `ripsecrets`) and `taplo` (also updating [0001](0001-toolchain.md) with the `taplo` pin) |
 | Bootstrap 06 | Accepted | Allium specifications and the `alliumpy` spec gate |
 | Bootstrap 07 | Accepted | Module boundaries and layers with `tach` |
 | Bootstrap 13 | Accepted | Container image (`wolfi-base`, Python version, non-root user, wheel-based multi-stage build) |
