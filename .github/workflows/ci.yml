@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    # Quoted because a YAML 1.1 parser treats barewords like `true`, `false`,
+    # `null`, `on`, or `1.0` as non-strings.
+    branches: ['main']
+  workflow_dispatch:
+
+# Read-only: CI runs the gate and nothing here publishes, comments, or writes
+# repository state.
+permissions:
+  contents: read
+
+# Cancel superseded runs on pull requests, but never cancel an in-progress or
+# queued run on `main`. Giving every non-pull-request run its own concurrency
+# group prevents GitHub from cancelling a pending run when a newer push arrives.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Each required platform/Python combination is a separately named job rather
+# than a matrix job, so `check` derives its verdict directly from GitHub
+# Actions `needs.*.result` with no shared artifact signals across re-run
+# attempts and no artifact expiration on failed-jobs-only retries. Every job
+# delegates setup to `./.github/actions/setup` and runs only `just check`.
+jobs:
+  linux-x86_64-py314:
+    name: linux-x86_64 (py3.14)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up toolchain and worktree
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.14'
+      - name: Run full check
+        run: just check
+
+  linux-x86_64-py315:
+    name: linux-x86_64 (py3.15)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up toolchain and worktree
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.15'
+      - name: Run full check
+        run: just check
+
+  linux-aarch64-py315:
+    name: linux-aarch64 (py3.15)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up toolchain and worktree
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.15'
+      - name: Run full check
+        run: just check
+
+  macos-arm64-py315:
+    name: macos-arm64 (py3.15)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up toolchain and worktree
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.15'
+      - name: Run full check
+        run: just check
+
+  # The single required status check for `main` (ticket 10). `if: always()`
+  # ensures it runs even when a needed job fails, is cancelled, or is skipped
+  # (otherwise GitHub skips `check`, and branch protection treats a skipped
+  # required check as passing). Later tickets add their CI jobs to `needs`, so
+  # `needs.*.result` enforces every required job automatically.
+  check:
+    name: check
+    needs:
+      - linux-x86_64-py314
+      - linux-x86_64-py315
+      - linux-aarch64-py315
+      - macos-arm64-py315
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every needed job succeeded
+        if: always()
+        shell: bash
+        env:
+          NEEDED_RESULTS: ${{ join(needs.*.result, ' ') }}
+          HAS_NON_SUCCESS: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NEEDED_RESULTS" ] || [ "$HAS_NON_SUCCESS" != "false" ]; then
+            printf 'check: required job did not succeed (results: %s)\n' "$NEEDED_RESULTS" >&2
+            exit 1
+          fi
+          read -r -a results <<< "$NEEDED_RESULTS"
+          for result in "${results[@]}"; do
+            if [ "$result" != "success" ]; then
+              printf 'check: unexpected non-success result: %s\n' "$result" >&2
+              exit 1
+            fi
+          done
