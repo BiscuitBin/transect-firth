@@ -174,10 +174,44 @@ def test_only_root_and_scripts_ruff_configs_exist(tmp_path: Path) -> None:
     errors4 = mod.check_ruff_configs(repo4)
     assert any("src/ruff.toml" in err for err in errors4), errors4
 
+    # Negative control 5: nested ruff.toml hidden behind a symlinked directory
+    repo5 = tmp_path / "symlink_dir_ruff"
+    _make_mini_repo(repo5)
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "ruff.toml").write_text('extend = "../ruff.toml"\n', encoding="utf-8")
+    (repo5 / "src" / "linked").symlink_to(outside)
+    errors5 = mod.check_ruff_configs(repo5)
+    assert any("src/linked/ruff.toml" in err for err in errors5), errors5
+
+
+@pytest.mark.parametrize(
+    "override_snippet",
+    [
+        '\n[lint]\nselect = ["TID251"]\n',
+        "\n[lint]\npreview = false\n",
+        '\n[lint.flake8-copyright]\nnotice-rgx = ".*"\n',
+    ],
+)
+def test_scripts_ruff_toml_cannot_weaken_selection_preview_or_copyright(
+    tmp_path: Path,
+    override_snippet: str,
+) -> None:
+    """`scripts/ruff.toml` cannot override `select`, `preview`, or `flake8-copyright`."""
+    mod = _load_script("check_py_lint.py")
+    _make_mini_repo(tmp_path)
+    scripts_cfg = tmp_path / "scripts" / "ruff.toml"
+    scripts_cfg.write_text(
+        scripts_cfg.read_text(encoding="utf-8") + override_snippet,
+        encoding="utf-8",
+    )
+    errors = mod.check_ruff_configs(tmp_path)
+    assert errors, f"expected config violation for override:\n{override_snippet}"
+
 
 @pytest.mark.anyio
 async def test_pt_and_async_rule_families_stay_enabled_through_all() -> None:
-    """Ruff's `PT` and `ASYNC` rule families stay on through `ALL`, with none ignored."""
+    """Ruff's `PT`, `ASYNC`, and protected-rule categories stay enabled through `ALL`."""
     proc = await anyio.run_process(
         [_tool_bin("ruff"), "rule", "--all", "--output-format", "json"],
         check=False,
@@ -185,15 +219,22 @@ async def test_pt_and_async_rule_families_stay_enabled_through_all() -> None:
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
     all_rules = json.loads(proc.stdout.decode("utf-8"))
 
+    mod = _load_script("check_py_lint.py")
     protected_tokens: set[str] = {"pt", "async", "all"}
     for rule in all_rules:
         code = str(rule.get("code", ""))
         name = str(rule.get("name", ""))
+        category = str(rule.get("category", "")).lower()
+        if code in {"TID251", "CPY001"} and category:
+            assert mod.is_protected_selector(category), (
+                f"protected category {category!r} for {code} missing from PROTECTED_SELECTORS"
+            )
         if code.startswith(("PT", "ASYNC")):
             protected_tokens.add(code.lower())
             protected_tokens.add(name.lower())
+            if category:
+                protected_tokens.add(category)
 
-    mod = _load_script("check_py_lint.py")
     root_data = tomllib.loads((REPO_ROOT / "ruff.toml").read_text(encoding="utf-8"))
     assert root_data["lint"]["select"] == ["ALL"]
 
@@ -388,9 +429,11 @@ def test_suppression_check_rejects_every_forbidden_comment_form(
         "TID251",
         "TID2",
         "TID",
+        "restriction",
         "missing-copyright-notice",
         "CPY001",
         "CPY",
+        "pedantic",
         "ALL",
     ],
 )
@@ -698,8 +741,8 @@ def test_py_typecheck_fails_when_root_is_dropped(tmp_path: Path) -> None:
     original_cfg = mypy_cfg.read_text(encoding="utf-8")
     mypy_cfg.write_text(
         original_cfg.replace(
-            "exclude = tests/fixtures/py-lint-violation",
-            r"exclude = tests/fixtures/py-lint-violation|scripts/check\.py",
+            "exclude = ^tests/fixtures/py-lint-violation/",
+            r"exclude = ^tests/fixtures/py-lint-violation/|scripts/check\.py",
         ),
         encoding="utf-8",
     )
@@ -712,3 +755,19 @@ def test_py_typecheck_fails_when_root_is_dropped(tmp_path: Path) -> None:
     )
     errors = mod.check_mypy_discovered_files(mypy_bin, tmp_path)
     assert any("scripts/check.py" in err for err in errors), errors
+
+
+def test_py_typecheck_rejects_per_module_strict_relaxation(tmp_path: Path) -> None:
+    """Weakening strict flags in `[mypy-src.*]` fails `check_mypy_config_invariants`."""
+    mod = _load_script("check_py_typecheck.py")
+    _make_mini_repo(tmp_path)
+    assert mod.check_mypy_config_invariants(tmp_path) == []
+
+    mypy_cfg = tmp_path / "mypy.ini"
+    mypy_cfg.write_text(
+        mypy_cfg.read_text(encoding="utf-8")
+        + "\n[mypy-transect_firth.*]\ndisallow_untyped_defs = False\n",
+        encoding="utf-8",
+    )
+    errors = mod.check_mypy_config_invariants(tmp_path)
+    assert any("disallow_untyped_defs" in err for err in errors), errors

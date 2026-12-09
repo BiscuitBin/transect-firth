@@ -24,7 +24,7 @@ Accepted
   - Every async test runs on both `asyncio` and `trio` through the single shared `anyio_backend` fixture in `tests/conftest.py`; suite hooks fail the session if any async test does not execute on both backends or if any other test or `conftest.py` overrides or parametrizes `anyio_backend`.
   - A first-party AST test fails if `anyio.run` is called anywhere outside `transect_firth.cli` (including tests and scripts).
   - `pytest.ini` (`filterwarnings = error`) plus a session-finish leak check fail the suite on un-awaited coroutines.
-- **What the bans do not cover:** third-party dependencies may use `asyncio` internally; the rule binds this repository's own code. Dynamic imports (`importlib.import_module`, `__import__`) of banned modules cannot be caught statically by `TID251` and remain an explicit code-review item.
+- **What the bans do not cover:** third-party dependencies may use `asyncio` internally; the rule binds this repository's own code. Dynamic imports (`importlib.import_module`, `__import__`, `sys.modules` lookups) and indirect stdlib/C-module re-exports (`shutil.os`, `posix`, `_interpreters`, `_asyncio`, `socketserver.ThreadingTCPServer`) cannot be caught statically by `TID251` and remain explicit code-review items.
 
 ## Consequences
 

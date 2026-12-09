@@ -16,10 +16,10 @@ Mock libraries and unrestricted monkeypatching couple tests to internal call pat
   - Ruff's `PT` (`flake8-pytest-style`) rule family stays enabled through `select = ["ALL"]` with none ignored (verified against Ruff 0.17.6, including `PT009` for `unittest`-style assertions).
   - `just lock-check` inspects `uv.lock` (using PEP 503 name normalization) and fails if any direct or transitive distribution is in `mock`, `pytest-mock`, `asynctest`, `httpx`, `respx`, or `biscuit-games-tooling`.
 - **What to use instead:**
-  - **HTTP boundaries:** use `httpx2`'s own transports (the HTTP test harness arrives with the post-spike skeleton). Neither `respx` nor `respx2` is used: `httpx2`'s transports fake HTTP without patching.
+  - **HTTP boundaries:** use `httpx2`'s own transports (the HTTP test harness arrives with the post-spike skeleton). Neither `respx` nor `respx2` is used: `httpx2`'s transports fake HTTP without patching (`respx` is statically banned in Ruff and `uv.lock`; `respx2` is disallowed by policy and code review).
   - **Other collaborators:** write a small hand-written fake implementing the boundary interface.
 - **Monkeypatching only where nothing else works:**
-  - Every use of the `monkeypatch` fixture (`monkeypatch.setattr`, `.setitem`, `.setenv`, `.delenv`, `.chdir`, `.syspath_prepend`, and the rest), any runtime use of `pytest.MonkeyPatch` (including `MonkeyPatch.context()`), and every call to the builtins `setattr` or `delattr` anywhere under `tests/` (including `conftest.py` files) must carry a `# monkeypatch: <reason>` comment with a non-empty reason on the same line.
+  - Every use of the `monkeypatch` fixture (`monkeypatch.setattr`, `.setitem`, `.setenv`, `.delenv`, `.chdir`, `.syspath_prepend`, and the rest), any runtime use of `pytest.MonkeyPatch` (including `MonkeyPatch.context()`), and every call to the builtins `setattr` or `delattr` anywhere under `tests/` (including `conftest.py` files) must carry a `# monkeypatch: <reason>` comment with a non-empty reason on the same line (or on the opening or closing line of a Ruff-formatted multiline call).
   - A first-party AST test enforces this rule across `tests/`; `src/` is not scanned.
 
 ## Consequences

@@ -27,7 +27,8 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
     "TrioBackend": "trio",
 }
 
-LogicalTestKey = tuple[str, str, tuple[tuple[str, str, str], ...]]
+LogicalTestKey = tuple[str, str, str, tuple[tuple[str, str, str, int], ...]]
+_FORBIDDEN_FILTERWARNING_CATEGORIES: frozenset[str] = frozenset({"", "runtimewarning", "warning"})
 
 
 def _shared_anyio_backend(request: pytest.FixtureRequest) -> str:
@@ -85,26 +86,42 @@ def _is_async_test_item(item: pytest.Item) -> bool:
     return inspect.iscoroutinefunction(target)
 
 
+def _strip_backend_from_callspec_id(callspec_id: str, backend: object) -> str:
+    if not isinstance(backend, str) or not backend:
+        return callspec_id
+    if callspec_id == backend:
+        return ""
+    prefix = f"{backend}-"
+    if callspec_id.startswith(prefix):
+        return callspec_id.removeprefix(prefix)
+    suffix = f"-{backend}"
+    if callspec_id.endswith(suffix):
+        return callspec_id.removesuffix(suffix)
+    return callspec_id
+
+
 def _logical_key(item: pytest.Function) -> LogicalTestKey | None:
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return None
+    backend = callspec.params.get("anyio_backend")
+    stripped_id = _strip_backend_from_callspec_id(str(callspec.id), backend)
     non_backend_params = tuple(
         sorted(
-            (name, type(val).__qualname__, repr(val))
+            (name, type(val).__qualname__, repr(val), id(val))
             for name, val in callspec.params.items()
             if name not in PROTECTED_FIXTURE_NAMES
         )
     )
     parent_id = item.parent.nodeid if item.parent is not None else ""
-    return (parent_id, item.originalname, non_backend_params)
+    return (parent_id, item.originalname, stripped_id, non_backend_params)
 
 
 def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -> None:
     module_name = getattr(obj, "__name__", None)
     if isinstance(module_name, str) and (
-        module_name == ANYIO_PLUGIN_MODULE
-        or module_name.startswith(("_pytest.", "pytest", "pluggy"))
+        module_name in {ANYIO_PLUGIN_MODULE, "pytest", "pluggy"}
+        or module_name.startswith(("_pytest.", "pytest.", "pluggy."))
     ):
         return
     try:
@@ -126,6 +143,16 @@ def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -
                 )
 
 
+def _silences_unawaited_coroutine_warning(spec: str) -> bool:
+    parts = [part.strip() for part in spec.split(":")]
+    action = parts[0].lower() if parts else ""
+    if action not in {"ignore", "default", "once", "module", "always"}:
+        return False
+    category = parts[2].lower() if len(parts) > 2 else ""  # ruff: ignore[magic-value-comparison]  warnings filter field index 2 is category
+    category_short = category.rsplit(".", 1)[-1]
+    return category_short in _FORBIDDEN_FILTERWARNING_CATEGORIES
+
+
 def _inspect_item(
     item: pytest.Item,
     state: _BackendAuditState,
@@ -140,6 +167,13 @@ def _inspect_item(
                 f"{item.nodeid}: local parametrize of {', '.join(bad)} is forbidden"
             )
 
+    for marker in item.iter_markers(name="filterwarnings"):
+        for raw_spec in marker.args:
+            if isinstance(raw_spec, str) and _silences_unawaited_coroutine_warning(raw_spec):
+                state.errors.append(
+                    f"{item.nodeid}: filterwarnings({raw_spec!r}) may hide un-awaited coroutines"
+                )
+
     if not record_expected or not _is_async_test_item(item):
         return
 
@@ -152,7 +186,8 @@ def _inspect_item(
             f"{item.nodeid}: async test did not bind shared anyio_backend ({backend!r})"
         )
         return
-    state.expected.setdefault(key, f"{key[0]}::{key[1]}")
+    label = f"{key[0]}::{key[1]}[{key[2]}]" if key[2] else f"{key[0]}::{key[1]}"
+    state.expected.setdefault(key, label)
 
 
 def _collect_leaked_coroutines(errors: list[str]) -> None:
@@ -269,13 +304,14 @@ def pytest_runtest_makereport(
     item: pytest.Item,
     call: pytest.CallInfo[None],
 ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
-    """Record the executed backend for every non-skipped async test call.
+    """Record the executed backend for every executed (non-skipped or xfailed) async test call.
 
     Returns:
         The `pytest.TestReport` produced for the test phase.
     """
     report = yield
-    if call.when == "call" and _is_async_test_item(item) and not report.skipped:
+    executed_call = not report.skipped or hasattr(report, "wasxfail")
+    if call.when == "call" and _is_async_test_item(item) and executed_call:
         assert isinstance(item, pytest.Function)
         key = _logical_key(item)
         actual_backend = item.stash.get(_ACTUAL_BACKEND_KEY, None)

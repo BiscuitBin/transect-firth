@@ -17,6 +17,7 @@ _MONKEYPATCH_MARKER_RE = re.compile(r"#\s*monkeypatch:(?P<reason>[^#]*)")
 _REASON_CONTENT_RE = re.compile(r"[A-Za-z0-9]")
 _ATTR_BUILTINS: frozenset[str] = frozenset({"setattr", "delattr"})
 _PAIR_LEN = 2
+_TRIPLE_LEN = 3
 
 
 def _marked_lines(path: Path) -> set[int]:
@@ -55,6 +56,19 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     return dotted in {("TYPE_CHECKING",), ("typing", "TYPE_CHECKING")}
 
 
+def _unpack_pairs(target: ast.expr, value: ast.expr) -> list[tuple[ast.expr, ast.expr]]:
+    if (
+        isinstance(target, (ast.Tuple, ast.List))
+        and isinstance(value, (ast.Tuple, ast.List))
+        and len(target.elts) == len(value.elts)
+    ):
+        pairs: list[tuple[ast.expr, ast.expr]] = []
+        for sub_target, sub_value in zip(target.elts, value.elts, strict=True):
+            pairs.extend(_unpack_pairs(sub_target, sub_value))
+        return pairs
+    return [(target, value)]
+
+
 class _MonkeypatchScanner(ast.NodeVisitor):
     """AST visitor detecting unmarked monkeypatching, MonkeyPatch, setattr, and delattr."""
 
@@ -64,17 +78,25 @@ class _MonkeypatchScanner(ast.NodeVisitor):
         self.violations: list[str] = []
 
         self._pytest_aliases: set[str] = set()
+        self._internal_pytest_aliases: set[str] = set()
         self._mp_mod_aliases: set[str] = set()
         self._mp_class_aliases: set[str] = set()
-        self._builtins_aliases: set[str] = set()
+        self._mp_type_aliases: set[str] = {"MonkeyPatch"}
+        self._builtins_aliases: set[str] = {"__builtins__"}
+        self._getattr_aliases: set[str] = {"getattr"}
 
         self._mp_instance_scopes: list[set[str]] = [{"monkeypatch"}]
+        self._mp_self_attr_scopes: list[set[str]] = [set()]
         self._mp_method_scopes: list[set[str]] = [set()]
         self._attr_builtin_scopes: list[set[str]] = [set(_ATTR_BUILTINS)]
 
     @property
     def _mp_instances(self) -> set[str]:
         return self._mp_instance_scopes[-1]
+
+    @property
+    def _mp_self_attrs(self) -> set[str]:
+        return self._mp_self_attr_scopes[-1]
 
     @property
     def _mp_methods(self) -> set[str]:
@@ -98,94 +120,214 @@ class _MonkeypatchScanner(ast.NodeVisitor):
                 f"{self.path}:{lineno}: {kind} requires `# monkeypatch: <reason>`"
             )
 
+    def _is_getattr_call(self, expr: ast.expr) -> tuple[ast.expr, str] | None:
+        if not isinstance(expr, ast.Call) or len(expr.args) < _PAIR_LEN:
+            return None
+        attr_arg = expr.args[1]
+        if not isinstance(attr_arg, ast.Constant) or not isinstance(attr_arg.value, str):
+            return None
+        func = expr.func
+        if isinstance(func, ast.Name) and func.id in self._getattr_aliases:
+            return (expr.args[0], attr_arg.value)
+        dotted = _dotted_name(func)
+        if (
+            dotted is not None
+            and len(dotted) == _PAIR_LEN
+            and dotted[0] in self._builtins_aliases
+            and dotted[1] == "getattr"
+        ):
+            return (expr.args[0], attr_arg.value)
+        return None
+
+    def _is_pytest_or_mp_module_expr(self, expr: ast.expr) -> bool:
+        dotted = _dotted_name(expr)
+        if dotted is None:
+            return False
+        if len(dotted) == 1:
+            return dotted[0] in self._pytest_aliases or dotted[0] in self._mp_mod_aliases
+        return (
+            len(dotted) == _PAIR_LEN
+            and (dotted[0] == "_pytest" or dotted[0] in self._internal_pytest_aliases)
+            and dotted[1] == "monkeypatch"
+        )
+
     def _is_monkeypatch_class_expr(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.NamedExpr):
+            return self._is_monkeypatch_class_expr(expr.value)
         if isinstance(expr, ast.Name) and expr.id in self._mp_class_aliases:
+            return True
+        ga = self._is_getattr_call(expr)
+        if ga is not None and ga[1] == "MonkeyPatch" and self._is_pytest_or_mp_module_expr(ga[0]):
             return True
         dotted = _dotted_name(expr)
         if dotted is None or len(dotted) < _PAIR_LEN or dotted[-1] != "MonkeyPatch":
             return False
         head = dotted[0]
-        if head in self._pytest_aliases and len(dotted) == _PAIR_LEN:
+        if (head in self._pytest_aliases or head in self._mp_mod_aliases) and (
+            len(dotted) == _PAIR_LEN
+        ):
             return True
-        if head in self._mp_mod_aliases and len(dotted) == _PAIR_LEN:
+        return (
+            len(dotted) == _TRIPLE_LEN
+            and (head == "_pytest" or head in self._internal_pytest_aliases)
+            and dotted[1] == "monkeypatch"
+        )
+
+    def _is_monkeypatch_instance_expr(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.NamedExpr):
+            return self._is_monkeypatch_instance_expr(expr.value)
+        if isinstance(expr, ast.Name) and expr.id in self._mp_instances:
             return True
-        return dotted == ("_pytest", "monkeypatch", "MonkeyPatch")
+        dotted = _dotted_name(expr)
+        return (
+            dotted is not None
+            and len(dotted) == _PAIR_LEN
+            and dotted[0] == "self"
+            and dotted[1] in self._mp_self_attrs
+        )
+
+    @staticmethod
+    def _is_getfixturevalue_monkeypatch(expr: ast.expr) -> bool:
+        if not isinstance(expr, ast.Call):
+            return False
+        if not (isinstance(expr.func, ast.Attribute) and expr.func.attr == "getfixturevalue"):
+            return False
+        if expr.args and isinstance(expr.args[0], ast.Constant):
+            return expr.args[0].value == "monkeypatch"
+        return any(
+            kw.arg == "argname"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value == "monkeypatch"
+            for kw in expr.keywords
+        )
 
     def _is_monkeypatch_context_or_ctor_call(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.NamedExpr):
+            return self._is_monkeypatch_context_or_ctor_call(expr.value)
+        if self._is_getfixturevalue_monkeypatch(expr):
+            return True
         if not isinstance(expr, ast.Call):
             return False
         func = expr.func
         if self._is_monkeypatch_class_expr(func):
             return True
         if isinstance(func, ast.Attribute) and func.attr == "context":
-            if self._is_monkeypatch_class_expr(func.value):
-                return True
-            if isinstance(func.value, ast.Name) and func.value.id in self._mp_instances:
-                return True
+            return (
+                self._is_monkeypatch_class_expr(func.value)
+                or self._is_monkeypatch_instance_expr(func.value)
+                or self._is_monkeypatch_context_or_ctor_call(func.value)
+            )
         return False
 
-    def _is_monkeypatch_attr_ref(self, expr: ast.expr) -> bool:
-        return (
-            isinstance(expr, ast.Attribute)
-            and isinstance(expr.value, ast.Name)
-            and expr.value.id in self._mp_instances
-        )
+    def _is_monkeypatch_method_expr(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.NamedExpr):
+            return self._is_monkeypatch_method_expr(expr.value)
+        if isinstance(expr, ast.Name) and expr.id in self._mp_methods:
+            return True
+        if isinstance(expr, ast.Attribute) and self._is_monkeypatch_instance_expr(expr.value):
+            return True
+        ga = self._is_getattr_call(expr)
+        return ga is not None and self._is_monkeypatch_instance_expr(ga[0])
 
     def _is_attr_builtin_expr(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.NamedExpr):
+            return self._is_attr_builtin_expr(expr.value)
         if isinstance(expr, ast.Name) and expr.id in self._attr_builtins:
             return True
         dotted = _dotted_name(expr)
-        return (
+        if (
             dotted is not None
             and len(dotted) == _PAIR_LEN
             and dotted[0] in self._builtins_aliases
             and dotted[1] in _ATTR_BUILTINS
+        ):
+            return True
+        if (
+            isinstance(expr, ast.Subscript)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in self._builtins_aliases
+            and isinstance(expr.slice, ast.Constant)
+            and expr.slice.value in _ATTR_BUILTINS
+        ):
+            return True
+        ga = self._is_getattr_call(expr)
+        return (
+            ga is not None
+            and ga[1] in _ATTR_BUILTINS
+            and isinstance(ga[0], ast.Name)
+            and ga[0].id in self._builtins_aliases
         )
 
-    @staticmethod
-    def _annotation_names_monkeypatch(annotation: ast.expr | None) -> bool:
+    def _annotation_names_monkeypatch(self, annotation: ast.expr | None) -> bool:
         if annotation is None:
             return False
         if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
             text = annotation.value.strip()
-            return text == "MonkeyPatch" or text.endswith(".MonkeyPatch")
+            return text in self._mp_type_aliases or any(
+                text.endswith(f".{name}") for name in self._mp_type_aliases
+            )
         for sub in ast.walk(annotation):
-            if isinstance(sub, ast.Name) and sub.id == "MonkeyPatch":
+            if isinstance(sub, ast.Name) and sub.id in self._mp_type_aliases:
                 return True
-            if isinstance(sub, ast.Attribute) and sub.attr == "MonkeyPatch":
+            if isinstance(sub, ast.Attribute) and sub.attr in self._mp_type_aliases:
                 return True
         return False
 
+    def _collect_type_checking_aliases(self, stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.ImportFrom) and node.module in {
+                    "pytest",
+                    "_pytest.monkeypatch",
+                }:
+                    for alias in node.names:
+                        if alias.name == "MonkeyPatch":
+                            self._mp_type_aliases.add(alias.asname or "MonkeyPatch")
+
     def visit_Import(self, node: ast.Import) -> None:
-        """Track pytest, `_pytest.monkeypatch`, and builtins import aliases."""
+        """Track pytest, `_pytest`, `_pytest.monkeypatch`, and builtins import aliases."""
         for alias in node.names:
             if alias.name == "pytest":
                 self._pytest_aliases.add(alias.asname or "pytest")
+            elif alias.name == "_pytest":
+                self._internal_pytest_aliases.add(alias.asname or "_pytest")
             elif alias.name == "_pytest.monkeypatch":
                 if alias.asname is not None:
                     self._mp_mod_aliases.add(alias.asname)
+                else:
+                    self._internal_pytest_aliases.add("_pytest")
             elif alias.name == "builtins":
                 self._builtins_aliases.add(alias.asname or "builtins")
 
+    def _record_builtin_from_import(self, names: list[ast.alias]) -> None:
+        for alias in names:
+            if alias.name in _ATTR_BUILTINS:
+                self._attr_builtins.add(alias.asname or alias.name)
+            elif alias.name == "getattr":
+                self._getattr_aliases.add(alias.asname or "getattr")
+
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        """Track `MonkeyPatch` and `setattr`/`delattr` from-imports."""
+        """Track `MonkeyPatch`, `getattr`, and `setattr`/`delattr` from-imports."""
         module = node.module
         if module in {"pytest", "_pytest.monkeypatch"}:
             for alias in node.names:
                 if alias.name == "MonkeyPatch":
-                    self._mp_class_aliases.add(alias.asname or "MonkeyPatch")
+                    bound = alias.asname or "MonkeyPatch"
+                    self._mp_class_aliases.add(bound)
+                    self._mp_type_aliases.add(bound)
         elif module == "_pytest":
-            for alias in node.names:
-                if alias.name == "monkeypatch":
-                    self._mp_mod_aliases.add(alias.asname or "monkeypatch")
+            self._mp_mod_aliases.update(
+                alias.asname or "monkeypatch"
+                for alias in node.names
+                if alias.name == "monkeypatch"
+            )
         elif module == "builtins":
-            for alias in node.names:
-                if alias.name in _ATTR_BUILTINS:
-                    self._attr_builtins.add(alias.asname or alias.name)
+            self._record_builtin_from_import(node.names)
 
     def visit_If(self, node: ast.If) -> None:
-        """Skip `if TYPE_CHECKING:` blocks while scanning `else:` branches."""
+        """Record type-only `MonkeyPatch` aliases inside `if TYPE_CHECKING:` and scan `else:`."""
         if _is_type_checking_guard(node.test):
+            self._collect_type_checking_aliases(node.body)
             for stmt in node.orelse:
                 self.visit(stmt)
             return
@@ -199,6 +341,7 @@ class _MonkeypatchScanner(ast.NodeVisitor):
                 self.visit(default)
 
         new_instances = set(self._mp_instances)
+        new_self_attrs = set(self._mp_self_attrs)
         new_methods = set(self._mp_methods)
         new_attr_builtins = set(self._attr_builtins)
 
@@ -213,6 +356,7 @@ class _MonkeypatchScanner(ast.NodeVisitor):
                 new_instances.add(arg.arg)
 
         self._mp_instance_scopes.append(new_instances)
+        self._mp_self_attr_scopes.append(new_self_attrs)
         self._mp_method_scopes.append(new_methods)
         self._attr_builtin_scopes.append(new_attr_builtins)
         try:
@@ -220,6 +364,7 @@ class _MonkeypatchScanner(ast.NodeVisitor):
                 self.visit(stmt)
         finally:
             self._mp_instance_scopes.pop()
+            self._mp_self_attr_scopes.pop()
             self._mp_method_scopes.pop()
             self._attr_builtin_scopes.pop()
 
@@ -231,30 +376,70 @@ class _MonkeypatchScanner(ast.NodeVisitor):
         """Visit an async function body without flagging parameter/return type annotations."""
         self._visit_function(node)
 
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        """Share `self.<attr>` monkeypatch bindings across methods within a test class."""
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for base in node.bases:
+            self.visit(base)
+        for kw in node.keywords:
+            self.visit(kw.value)
+        self._mp_self_attr_scopes.append(set(self._mp_self_attrs))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._mp_self_attr_scopes.pop()
+
     def _bind_alias(self, target: ast.expr, value: ast.expr) -> None:
+        if (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "self"
+            and (
+                self._is_monkeypatch_instance_expr(value)
+                or self._is_monkeypatch_context_or_ctor_call(value)
+            )
+        ):
+            self._mp_self_attrs.add(target.attr)
+            return
+
         if not isinstance(target, ast.Name):
             return
-        if (
-            isinstance(value, ast.Name) and value.id in self._mp_instances
-        ) or self._is_monkeypatch_context_or_ctor_call(value):
+        if self._is_monkeypatch_instance_expr(value) or self._is_monkeypatch_context_or_ctor_call(
+            value
+        ):
             self._mp_instances.add(target.id)
-        elif self._is_monkeypatch_attr_ref(value):
+        elif self._is_monkeypatch_class_expr(value):
+            self._mp_class_aliases.add(target.id)
+        elif self._is_monkeypatch_method_expr(value):
             self._mp_methods.add(target.id)
         elif self._is_attr_builtin_expr(value):
             self._attr_builtins.add(target.id)
 
     def visit_Assign(self, node: ast.Assign) -> None:
-        """Track local aliases of `monkeypatch`, `MonkeyPatch()`, and `setattr`/`delattr`."""
+        """Track local aliases (including unpacking) of monkeypatch and setattr/delattr."""
         for target in node.targets:
-            self._bind_alias(target, node.value)
+            for sub_target, sub_value in _unpack_pairs(target, node.value):
+                self._bind_alias(sub_target, sub_value)
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         """Visit annotated assignments while ignoring type annotations."""
+        if isinstance(node.target, ast.Name) and self._annotation_names_monkeypatch(
+            node.annotation
+        ):
+            self._mp_instances.add(node.target.id)
         if node.value is not None:
-            self._bind_alias(node.target, node.value)
+            for sub_target, sub_value in _unpack_pairs(node.target, node.value):
+                self._bind_alias(sub_target, sub_value)
             self.visit(node.value)
         self.visit(node.target)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        """Track walrus-expression aliases of monkeypatch, MonkeyPatch, and setattr/delattr."""
+        self._bind_alias(node.target, node.value)
+        self.generic_visit(node)
 
     def _visit_with(self, node: ast.With | ast.AsyncWith) -> None:
         for item in node.items:
@@ -278,33 +463,36 @@ class _MonkeypatchScanner(ast.NodeVisitor):
         """Track async-with `MonkeyPatch.context()` bindings."""
         self._visit_with(node)
 
-    def visit_Call(self, node: ast.Call) -> None:
-        """Check calls on `monkeypatch`, `MonkeyPatch`, and `setattr`/`delattr`."""
+    def _classify_call(self, node: ast.Call) -> str | None:
         func = node.func
-        skip_func_visit = False
-
+        if self._is_getfixturevalue_monkeypatch(node):
+            return 'dynamic `getfixturevalue("monkeypatch")` lookup'
         if self._is_monkeypatch_class_expr(func):
-            self._record(node, "use of pytest.MonkeyPatch")
-            skip_func_visit = True
-        elif isinstance(func, ast.Attribute) and self._is_monkeypatch_class_expr(func.value):
-            self._record(node, f"use of pytest.MonkeyPatch.{func.attr}")
-            skip_func_visit = True
-        elif isinstance(func, ast.Attribute) and (
-            isinstance(func.value, ast.Name) and func.value.id in self._mp_instances
+            return "use of pytest.MonkeyPatch"
+        if isinstance(func, ast.Attribute) and (
+            self._is_monkeypatch_class_expr(func.value)
+            or (
+                func.attr == "context"
+                and isinstance(func.value, ast.Call)
+                and self._is_monkeypatch_class_expr(func.value.func)
+            )
         ):
-            self._record(node, f"monkeypatch.{func.attr} call")
-            skip_func_visit = True
-        elif isinstance(func, ast.Name) and func.id in self._mp_methods:
-            self._record(node, f"aliased monkeypatch call `{func.id}`")
-            skip_func_visit = True
-        elif self._is_attr_builtin_expr(func):
+            return f"use of pytest.MonkeyPatch.{func.attr}"
+        if self._is_monkeypatch_method_expr(func):
+            return "monkeypatch fixture call"
+        if self._is_attr_builtin_expr(func):
             dotted = _dotted_name(func)
             label = ".".join(dotted) if dotted is not None else "setattr/delattr"
-            self._record(node, f"builtin `{label}` call")
-            skip_func_visit = True
+            return f"builtin `{label}` call"
+        return None
 
-        if not skip_func_visit:
-            self.visit(func)
+    def visit_Call(self, node: ast.Call) -> None:
+        """Check calls on `monkeypatch`, `MonkeyPatch`, and `setattr`/`delattr`."""
+        kind = self._classify_call(node)
+        if kind is not None:
+            self._record(node, kind)
+        else:
+            self.visit(node.func)
         for arg in node.args:
             self.visit(arg)
         for kw in node.keywords:
@@ -389,7 +577,33 @@ def test_src_directory_is_not_scanned_by_monkeypatch_gate() -> None:
         "def test_a(monkeypatch) -> None:\n    monkeypatch.syspath_prepend('/tmp')\n",
         "def test_a(monkeypatch) -> None:\n    monkeypatch.undo()\n",
         "def test_a(monkeypatch) -> None:\n    mp = monkeypatch\n    mp.setenv('K', 'V')\n",
-        "def test_a(monkeypatch) -> None:\n    fn = monkeypatch.setattr\n    fn(obj, 'x', 1)\n",
+        "def test_a(monkeypatch) -> None:\n    (mp,) = (monkeypatch,)\n    mp.setenv('K', 'V')\n",
+        "def test_a(monkeypatch) -> None:\n    (mp := monkeypatch).setenv('K', 'V')\n",
+        (
+            "def test_a(monkeypatch) -> None:\n"
+            "    f1 = monkeypatch.setattr\n"
+            "    f2 = f1\n"
+            "    f2(obj, 'x', 1)\n"
+        ),
+        ("def test_a(monkeypatch) -> None:\n    getattr(monkeypatch, 'setenv')('K', 'V')\n"),
+        (
+            "def test_a(request) -> None:\n"
+            "    mp = request.getfixturevalue('monkeypatch')\n"
+            "    mp.setenv('K', 'V')\n"
+        ),
+        (
+            "class TestA:\n"
+            "    def test_a(self, monkeypatch) -> None:\n"
+            "        self.mp = monkeypatch\n"
+            "        self.mp.setenv('K', 'V')\n"
+        ),
+        (
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from pytest import MonkeyPatch as MP\n"
+            "def helper(patcher: 'MP') -> None:\n"
+            "    patcher.setenv('K', 'V')\n"
+        ),
         (
             "import pytest\n"
             "def helper(patcher: pytest.MonkeyPatch) -> None:\n"
@@ -403,6 +617,12 @@ def test_src_directory_is_not_scanned_by_monkeypatch_gate() -> None:
             "        pass\n"
         ),
         (
+            "import pytest\n"
+            "def test_a() -> None:\n"
+            "    with pytest.MonkeyPatch().context() as mp:  # monkeypatch: scoped\n"
+            "        mp.setenv('K', 'V')\n"
+        ),
+        (
             "from pytest import MonkeyPatch\n"
             "def test_a() -> None:\n"
             "    with MonkeyPatch.context() as mp:\n"
@@ -414,6 +634,8 @@ def test_src_directory_is_not_scanned_by_monkeypatch_gate() -> None:
             "    cls = pt.MonkeyPatch\n"
             "    assert cls is not None\n"
         ),
+        ("import pytest\ndef test_a() -> None:\n    getattr(pytest, 'MonkeyPatch')()\n"),
+        ("import _pytest as p\ndef test_a() -> None:\n    p.monkeypatch.MonkeyPatch()\n"),
         (
             "from _pytest.monkeypatch import MonkeyPatch\n"
             "def test_a() -> None:\n"
@@ -422,6 +644,9 @@ def test_src_directory_is_not_scanned_by_monkeypatch_gate() -> None:
         "def test_a() -> None:\n    setattr(obj, 'x', 1)\n",
         "def test_a() -> None:\n    delattr(obj, 'x')\n",
         "import builtins\ndef test_a() -> None:\n    builtins.setattr(obj, 'x', 1)\n",
+        "import builtins\ndef test_a() -> None:\n    getattr(builtins, 'setattr')(obj, 'x', 1)\n",
+        "def test_a() -> None:\n    __builtins__.setattr(obj, 'x', 1)\n",
+        "def test_a() -> None:\n    __builtins__['delattr'](obj, 'x')\n",
         "import builtins as b\ndef test_a() -> None:\n    b.delattr(obj, 'x')\n",
         "from builtins import setattr as sa\ndef test_a() -> None:\n    sa(obj, 'x', 1)\n",
         "def test_a() -> None:\n    fn = setattr\n    fn(obj, 'x', 1)\n",

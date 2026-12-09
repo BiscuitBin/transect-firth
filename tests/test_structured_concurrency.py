@@ -59,7 +59,10 @@ class _AnyioBindings:
         self.root_aliases: set[str] = set()
         self.loop_module_aliases: set[str] = set()
         self.run_aliases: set[str] = set()
+        self.backend_getter_aliases: set[str] = set()
+        self.backend_instance_aliases: set[str] = set()
         self.builtins_aliases: set[str] = set()
+        self.getattr_aliases: set[str] = {"getattr"}
         self.star_import_lines: list[int] = []
 
 
@@ -77,6 +80,11 @@ def _record_import(node: ast.Import, bindings: _AnyioBindings) -> None:
 
 
 def _record_import_from(node: ast.ImportFrom, bindings: _AnyioBindings) -> None:
+    if node.module == "builtins":
+        bindings.getattr_aliases.update(
+            alias.asname or "getattr" for alias in node.names if alias.name == "getattr"
+        )
+        return
     if node.module is None or not _is_disallowed_anyio_module(node.module):
         return
     for alias in node.names:
@@ -84,10 +92,12 @@ def _record_import_from(node: ast.ImportFrom, bindings: _AnyioBindings) -> None:
             bindings.star_import_lines.append(node.lineno)
         elif alias.name == "run":
             bindings.run_aliases.add(alias.asname or "run")
-        elif node.module == "anyio" and alias.name == "_core":
-            bindings.loop_module_aliases.add(alias.asname or "_core")
-        elif node.module == "anyio._core" and alias.name == "_eventloop":
-            bindings.loop_module_aliases.add(alias.asname or "_eventloop")
+        elif alias.name == "get_async_backend":
+            bindings.backend_getter_aliases.add(alias.asname or "get_async_backend")
+        elif (node.module == "anyio" and alias.name == "_core") or (
+            node.module == "anyio._core" and alias.name == "_eventloop"
+        ):
+            bindings.loop_module_aliases.add(alias.asname or alias.name)
 
 
 def _collect_anyio_bindings(tree: ast.AST) -> _AnyioBindings:
@@ -115,70 +125,134 @@ def _is_anyio_run_target(
     return head in bindings.loop_module_aliases
 
 
+def _is_backend_getter_call(expr: ast.expr, bindings: _AnyioBindings) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    if isinstance(expr.func, ast.Name) and expr.func.id in bindings.backend_getter_aliases:
+        return True
+    dotted = _dotted_name(expr.func)
+    if dotted is not None and len(dotted) >= _PAIR_LEN and dotted[-1] == "get_async_backend":
+        return _is_anyio_run_target(dotted[:-1], bindings)
+    return False
+
+
+def _is_getattr_anyio_run(expr: ast.expr, bindings: _AnyioBindings) -> bool:
+    if not isinstance(expr, ast.Call) or len(expr.args) < _PAIR_LEN:
+        return False
+    func_dotted = _dotted_name(expr.func)
+    is_getattr = (
+        isinstance(expr.func, ast.Name) and expr.func.id in bindings.getattr_aliases
+    ) or (
+        func_dotted is not None
+        and len(func_dotted) == _PAIR_LEN
+        and func_dotted[0] in bindings.builtins_aliases
+        and func_dotted[1] == "getattr"
+    )
+    if not is_getattr:
+        return False
+    target_dotted = _dotted_name(expr.args[0])
+    attr_arg = expr.args[1]
+    return (
+        isinstance(attr_arg, ast.Constant)
+        and attr_arg.value == "run"
+        and target_dotted is not None
+        and _is_anyio_run_target(target_dotted, bindings)
+    )
+
+
 def _is_anyio_run_expr(expr: ast.expr, bindings: _AnyioBindings) -> bool:
-    """Return whether `expr` evaluates to `anyio.run`.
+    """Return whether `expr` evaluates to `anyio.run` or an async backend `.run` method.
 
     Returns:
-        `True` if `expr` references `anyio.run` directly, via submodule, or via `getattr`.
+        `True` if `expr` references `anyio.run` directly, via submodule, backend, or `getattr`.
     """
+    if isinstance(expr, ast.NamedExpr):
+        return _is_anyio_run_expr(expr.value, bindings)
     if isinstance(expr, ast.Name) and expr.id in bindings.run_aliases:
+        return True
+    if (
+        isinstance(expr, ast.Attribute)
+        and expr.attr == "run"
+        and (
+            _is_backend_getter_call(expr.value, bindings)
+            or (
+                isinstance(expr.value, ast.Name)
+                and expr.value.id in bindings.backend_instance_aliases
+            )
+        )
+    ):
         return True
 
     dotted = _dotted_name(expr)
-    if dotted is not None and len(dotted) >= _PAIR_LEN and dotted[-1] == "run":
-        head, *middle, _tail = dotted
-        if head in bindings.root_aliases and (not middle or middle[0] != "from_thread"):
-            return True
-        if head in bindings.loop_module_aliases:
-            return True
+    if (
+        dotted is not None
+        and len(dotted) >= _PAIR_LEN
+        and dotted[-1] == "run"
+        and _is_anyio_run_target(dotted[:-1], bindings)
+    ):
+        return True
 
-    if isinstance(expr, ast.Call):
-        func_dotted = _dotted_name(expr.func)
-        is_getattr = func_dotted == ("getattr",) or (
-            func_dotted is not None
-            and len(func_dotted) == _PAIR_LEN
-            and func_dotted[0] in bindings.builtins_aliases
-            and func_dotted[1] == "getattr"
-        )
-        if is_getattr and len(expr.args) >= _PAIR_LEN:
-            target_dotted = _dotted_name(expr.args[0])
-            attr_arg = expr.args[1]
-            if (
-                isinstance(attr_arg, ast.Constant)
-                and attr_arg.value == "run"
-                and target_dotted is not None
-                and _is_anyio_run_target(target_dotted, bindings)
-            ):
-                return True
+    return _is_getattr_anyio_run(expr, bindings)
 
-    return False
+
+def _unpack_target_pairs(target: ast.expr, value: ast.expr) -> list[tuple[ast.Name, ast.expr]]:
+    if isinstance(target, ast.Name):
+        return [(target, value)]
+    if (
+        isinstance(target, (ast.Tuple, ast.List))
+        and isinstance(value, (ast.Tuple, ast.List))
+        and len(target.elts) == len(value.elts)
+    ):
+        pairs: list[tuple[ast.Name, ast.expr]] = []
+        for sub_target, sub_value in zip(target.elts, value.elts, strict=True):
+            pairs.extend(_unpack_target_pairs(sub_target, sub_value))
+        return pairs
+    return []
 
 
 def _assignment_pairs(tree: ast.AST) -> list[tuple[ast.Name, ast.expr]]:
     pairs: list[tuple[ast.Name, ast.expr]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
-            pairs.extend(
-                (target, node.value) for target in node.targets if isinstance(target, ast.Name)
-            )
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and node.value is not None
-            and isinstance(node.target, ast.Name)
-        ):
+            for target in node.targets:
+                pairs.extend(_unpack_target_pairs(target, node.value))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            pairs.extend(_unpack_target_pairs(node.target, node.value))
+        elif isinstance(node, ast.NamedExpr):
             pairs.append((node.target, node.value))
     return pairs
 
 
+def _propagate_one_binding(target_id: str, value: ast.expr, bindings: _AnyioBindings) -> bool:
+    if target_id not in bindings.run_aliases and _is_anyio_run_expr(value, bindings):
+        bindings.run_aliases.add(target_id)
+        return True
+    if target_id not in bindings.backend_instance_aliases and _is_backend_getter_call(
+        value, bindings
+    ):
+        bindings.backend_instance_aliases.add(target_id)
+        return True
+    dotted = _dotted_name(value)
+    if dotted is None:
+        return False
+    if len(dotted) == 1 and dotted[0] in bindings.root_aliases:
+        if target_id not in bindings.root_aliases:
+            bindings.root_aliases.add(target_id)
+            return True
+    elif _is_anyio_run_target(dotted, bindings) and target_id not in bindings.loop_module_aliases:
+        bindings.loop_module_aliases.add(target_id)
+        return True
+    return False
+
+
 def _propagate_run_aliases(tree: ast.AST, bindings: _AnyioBindings) -> None:
-    """Track simple local variable rebindings of `anyio.run` to a fixed point."""
+    """Track local variable rebindings of `anyio`, loop submodules, and `anyio.run`."""
     pairs = _assignment_pairs(tree)
     changed = True
     while changed:
         changed = False
         for target, value in pairs:
-            if target.id not in bindings.run_aliases and _is_anyio_run_expr(value, bindings):
-                bindings.run_aliases.add(target.id)
+            if _propagate_one_binding(target.id, value, bindings):
                 changed = True
 
 
@@ -300,7 +374,17 @@ def test_no_anyio_run_outside_cli_module() -> None:
         "from anyio._core import _eventloop\n_eventloop.run(main)\n",
         "import anyio._core._eventloop\nanyio._core._eventloop.run(main)\n",
         "import anyio\nrunner = anyio.run\nrunner(main)\n",
+        "import anyio\naio = anyio\naio.run(main)\n",
+        "import anyio._core._eventloop\nev = anyio._core._eventloop\nev.run(main)\n",
         'import anyio\ngetattr(anyio, "run")(main)\n',
+        'import anyio\nfrom builtins import getattr as ga\nga(anyio, "run")(main)\n',
+        "import anyio\n(r := anyio.run)(main)\n",
+        "import anyio\n(r,) = (anyio.run,)\nr(main)\n",
+        (
+            "from anyio._core._eventloop import get_async_backend\n"
+            'get_async_backend("asyncio").run(main)\n'
+        ),
+        'import anyio._core._eventloop as ev\nb = ev.get_async_backend("asyncio")\nb.run(main)\n',
         "from anyio import *\n",
     ],
 )
@@ -362,7 +446,7 @@ def test_ast_scan_covers_non_lint_fixtures_while_skipping_lint_controls(tmp_path
 
 @pytest.mark.anyio
 async def test_suite_enforces_both_anyio_backends_pass_when_both_run(tmp_path: Path) -> None:
-    """Suite enforcement passes when async, method, and parametrized tests run on both backends."""
+    """Suite enforcement passes when async, method, parametrized, and xfail tests run on both."""
     _write_proxy_conftest(tmp_path)
     (tmp_path / "test_good.py").write_text(
         "import pytest\n\n"
@@ -370,10 +454,14 @@ async def test_suite_enforces_both_anyio_backends_pass_when_both_run(tmp_path: P
         "async def test_ok(anyio_backend_name: str) -> None:\n"
         "    assert anyio_backend_name in {'asyncio', 'trio'}\n\n"
         "@pytest.mark.anyio\n"
-        "@pytest.mark.parametrize('item', ['alpha', 'beta'])\n"
-        "async def test_param(item: str, anyio_backend_name: str) -> None:\n"
-        "    assert item in {'alpha', 'beta'}\n"
+        "@pytest.mark.parametrize('item', [1, 1], ids=['first', 'second'])\n"
+        "async def test_dup_values(item: int, anyio_backend_name: str) -> None:\n"
+        "    assert item == 1\n"
         "    assert anyio_backend_name in {'asyncio', 'trio'}\n\n"
+        "@pytest.mark.anyio\n"
+        "@pytest.mark.xfail(reason='expected failure still runs on both backends')\n"
+        "async def test_expected_fail(anyio_backend_name: str) -> None:\n"
+        "    assert anyio_backend_name not in {'asyncio', 'trio'}\n\n"
         "class TestGroup:\n"
         "    @pytest.mark.anyio\n"
         "    async def test_method(self, anyio_backend_name: str) -> None:\n"
@@ -473,16 +561,19 @@ async def test_suite_fails_on_pytest_generate_tests_anyio_backend(tmp_path: Path
 
 
 @pytest.mark.anyio
-async def test_suite_fails_when_test_module_overrides_anyio_backend(tmp_path: Path) -> None:
-    """A test file defining its own `anyio_backend` fixture fails the session."""
+@pytest.mark.parametrize("filename", ["test_override.py", "pytest_override_test.py"])
+async def test_suite_fails_when_test_module_overrides_anyio_backend(
+    tmp_path: Path,
+    filename: str,
+) -> None:
+    """A test file (including `pytest_*_test.py`) defining `anyio_backend` fails the session."""
     _write_proxy_conftest(tmp_path)
-    (tmp_path / "test_override.py").write_text(
+    (tmp_path / filename).write_text(
         "import pytest\n\n"
         "@pytest.fixture\n"
         "def anyio_backend() -> str:\n"
         "    return 'asyncio'\n\n"
-        "@pytest.mark.anyio\n"
-        "async def test_uses_override() -> None:\n"
+        "def test_sync_in_override_module() -> None:\n"
         "    assert True\n",
         encoding="utf-8",
     )
@@ -545,6 +636,24 @@ async def test_unawaited_coroutine_fails_pytest_suite(tmp_path: Path) -> None:
     output = stdout + stderr
     assert "was never awaited" in output
     assert "3 failed" in output
+
+
+@pytest.mark.anyio
+async def test_filterwarnings_ignoring_runtimewarning_fails_suite(tmp_path: Path) -> None:
+    """`filterwarnings('ignore::RuntimeWarning')` cannot hide un-awaited coroutines."""
+    _write_proxy_conftest(tmp_path)
+    (tmp_path / "test_filtered_coro.py").write_text(
+        "import pytest\n\n"
+        "async def _coro() -> int:\n"
+        "    return 1\n\n"
+        "@pytest.mark.filterwarnings('ignore::RuntimeWarning')\n"
+        "def test_tries_to_silence_coro() -> None:\n"
+        "    _coro()\n",
+        encoding="utf-8",
+    )
+    rc, stdout, stderr = await _run_pytest_on(tmp_path)
+    assert rc != 0
+    assert "filterwarnings" in stdout + stderr
 
 
 @pytest.mark.anyio

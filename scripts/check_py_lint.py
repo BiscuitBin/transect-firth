@@ -92,6 +92,8 @@ PROTECTED_SELECTORS: frozenset[str] = frozenset(
         "cpy00",
         "cpy001",
         "missing-copyright-notice",
+        "pedantic",
+        "restriction",
         "tid",
         "tid2",
         "tid25",
@@ -109,7 +111,7 @@ _NOQA_DIRECTIVE_RE = re.compile(
 )
 _NOQA_SELECTOR_RE = re.compile(
     r"^(?:[A-Z]{1,6}[0-9]{1,4}|TID|TID2|TID25|CPY|CPY0|CPY00|ALL"
-    r"|banned-api|missing-copyright-notice)$",
+    r"|banned-api|missing-copyright-notice|pedantic|restriction)$",
     re.IGNORECASE,
 )
 
@@ -247,20 +249,92 @@ def iter_config_selectors(config_data: dict[str, object]) -> list[tuple[str, str
 def _walk_repo_files(repo_root: Path) -> list[Path]:
     """Walk `repo_root` skipping VCS, virtualenv, cache, and build directories.
 
+    Follows directory symlinks safely using `(st_dev, st_ino)` cycle detection so a
+    symlinked directory cannot hide a nested Ruff config.
+
     Returns:
-        Sorted list of discovered files (including file symlinks; directory symlinks are skipped).
+        Sorted list of discovered files.
     """
     found: list[Path] = []
+    visited_dirs: set[tuple[int, int]] = set()
+    root_stat = repo_root.stat()
+    visited_dirs.add((root_stat.st_dev, root_stat.st_ino))
     stack = [repo_root]
     while stack:
         current = stack.pop()
         for child in sorted(current.iterdir()):
             if child.is_dir():
-                if not child.is_symlink() and child.name not in PRUNED_DIRS:
+                if child.name in PRUNED_DIRS:
+                    continue
+                try:
+                    st = child.stat()
+                except OSError:
+                    continue
+                dir_id = (st.st_dev, st.st_ino)
+                if dir_id not in visited_dirs:
+                    visited_dirs.add(dir_id)
                     stack.append(child)
             elif child.is_file() or child.is_symlink():
                 found.append(child)
     return sorted(found)
+
+
+def _validate_root_ruff_invariants(data: dict[str, object]) -> list[str]:
+    """Ensure root `ruff.toml` keeps `ALL`, preview, gitignore respect, and default force-exclude.
+
+    Returns:
+        List of invariant violations for `ruff.toml`.
+    """
+    errors: list[str] = []
+    if data.get("respect-gitignore") is False:
+        errors.append("py-lint: ruff.toml must not set respect-gitignore = false")
+    if data.get("force-exclude") is True:
+        errors.append("py-lint: ruff.toml must keep force-exclude at its false default")
+    lint = data.get("lint")
+    if not isinstance(lint, dict):
+        return [*errors, "py-lint: ruff.toml is missing the [lint] table"]
+    if lint.get("select") != ["ALL"]:
+        errors.append(
+            f"py-lint: ruff.toml [lint].select must be ['ALL'], got {lint.get('select')!r}"
+        )
+    if lint.get("preview") is not True:
+        errors.append("py-lint: ruff.toml [lint].preview must be true")
+    return errors
+
+
+_SCRIPTS_FORBIDDEN_TOP_KEYS: frozenset[str] = frozenset(
+    {"exclude", "extend-exclude", "force-exclude", "preview", "respect-gitignore", "select"}
+)
+_SCRIPTS_FORBIDDEN_LINT_KEYS: frozenset[str] = frozenset(
+    {"extend-select", "flake8-copyright", "preview", "select"}
+)
+
+
+def _validate_scripts_ruff_invariants(data: dict[str, object]) -> list[str]:
+    """Ensure `scripts/ruff.toml` extends root and does not weaken lint selection or preview.
+
+    Returns:
+        List of invariant violations for `scripts/ruff.toml`.
+    """
+    errors: list[str] = []
+    if data.get("extend") != "../ruff.toml":
+        errors.append(
+            "py-lint: scripts/ruff.toml must set extend = '../ruff.toml', "
+            f"got {data.get('extend')!r}"
+        )
+    errors.extend(
+        f"py-lint: scripts/ruff.toml must not override top-level key {key!r}"
+        for key in sorted(_SCRIPTS_FORBIDDEN_TOP_KEYS)
+        if key in data
+    )
+    lint = data.get("lint")
+    if isinstance(lint, dict):
+        errors.extend(
+            f"py-lint: scripts/ruff.toml must not override [lint].{key}"
+            for key in sorted(_SCRIPTS_FORBIDDEN_LINT_KEYS)
+            if key in lint
+        )
+    return errors
 
 
 def check_ruff_configs(repo_root: Path) -> list[str]:
@@ -304,6 +378,10 @@ def check_ruff_configs(repo_root: Path) -> list[str]:
         except (OSError, tomllib.TOMLDecodeError) as exc:
             errors.append(f"py-lint: failed to parse {rel}: {exc}")
             continue
+        if rel == "ruff.toml":
+            errors.extend(_validate_root_ruff_invariants(data))
+        elif rel == "scripts/ruff.toml":
+            errors.extend(_validate_scripts_ruff_invariants(data))
         errors.extend(
             f"py-lint: {rel} silences protected rule via {location}: {selector!r}"
             for location, selector in iter_config_selectors(data)

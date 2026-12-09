@@ -3,6 +3,7 @@
 """Verify mypy file discovery and strict-mode positive control."""
 
 import argparse
+import configparser
 import re
 import shutil
 import subprocess
@@ -21,6 +22,21 @@ REQUIRED_ROOT_FILES: tuple[str, ...] = (
 EXPECTED_STRICT_LINE = 6
 EXPECTED_STRICT_CODE = "[no-untyped-def]"
 _FOUND_SOURCE_RE = re.compile(r"Found source:\s+BuildSource\(path='([^']+)'")
+_STRICT_BOOL_KEYS: frozenset[str] = frozenset(
+    {
+        "strict",
+        "disallow_untyped_defs",
+        "disallow_incomplete_defs",
+        "check_untyped_defs",
+        "disallow_any_generics",
+        "disallow_untyped_calls",
+        "no_implicit_reexport",
+        "strict_equality",
+        "warn_redundant_casts",
+        "warn_unused_ignores",
+        "warn_unreachable",
+    }
+)
 
 
 def _require_mypy() -> str:
@@ -39,6 +55,42 @@ def _require_mypy() -> str:
         msg = "py-typecheck: mypy executable not found"
         raise RuntimeError(msg)
     return str(Path(resolved).resolve())
+
+
+def check_mypy_config_invariants(repo_root: Path) -> list[str]:
+    """Verify `mypy.ini` keeps `strict = True` and no `[mypy-*]` section relaxes strict flags.
+
+    Returns:
+        List of configuration error messages; empty if clean.
+    """
+    cfg_path = repo_root / "mypy.ini"
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        read_files = parser.read(cfg_path, encoding="utf-8")
+    except (OSError, configparser.Error) as exc:
+        return [f"py-typecheck: failed to parse {cfg_path}: {exc}"]
+    if not read_files or not parser.has_section("mypy"):
+        return [f"py-typecheck: missing [mypy] section in {cfg_path}"]
+
+    errors: list[str] = []
+    if not parser.getboolean("mypy", "strict", fallback=False):
+        errors.append("py-typecheck: mypy.ini [mypy] must keep strict = True")
+
+    for section in parser.sections():
+        if section != "mypy" and not section.startswith("mypy-"):
+            continue
+        errors.extend(
+            f"py-typecheck: mypy.ini [{section}] weakens strict checking via {key} = False"
+            for key in sorted(_STRICT_BOOL_KEYS)
+            if parser.has_option(section, key) and not parser.getboolean(section, key)
+        )
+        if parser.has_option(section, "ignore_errors") and parser.getboolean(
+            section, "ignore_errors"
+        ):
+            errors.append(
+                f"py-typecheck: mypy.ini [{section}] silences type errors via ignore_errors = True"
+            )
+    return errors
 
 
 def check_mypy_discovered_files(mypy_bin: str, repo_root: Path) -> list[str]:
@@ -149,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     errors = [
+        *check_mypy_config_invariants(repo_root),
         *check_mypy_discovered_files(mypy_bin, repo_root),
         *check_mypy_positive_control(mypy_bin, repo_root),
     ]
