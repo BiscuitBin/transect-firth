@@ -56,15 +56,15 @@ runs:
     # Restore prek's cache directory before `just initialize` so hook
     # environments are reused once prek is configured (and skipped cleanly
     # until then). Keyed by OS, arch, Python version, hook config files,
-    # pyproject.toml, uv.lock, and initialization/hook scripts so incompatible
-    # hook environments are never shared across legs or stale tool pins.
+    # Justfile, pyproject.toml, uv.lock, and repository setup scripts so
+    # incompatible hook environments are never shared across legs or stale pins.
     - name: Restore prek cache
       id: prek-cache
       if: inputs.cache == 'true' && inputs.initialize == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/prek
-        key: ${{ runner.os }}-${{ runner.arch }}-prek-py${{ inputs.python-version }}-${{ hashFiles('.pre-commit-*.yaml', '.pre-commit-*.yml', 'prek*.toml', 'pyproject.toml', 'uv.lock', 'scripts/install_hooks.py', 'scripts/initialize.sh') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-prek-py${{ inputs.python-version }}-${{ hashFiles('.pre-commit-*.yaml', '.pre-commit-*.yml', 'prek*.toml', 'Justfile', 'pyproject.toml', 'uv.lock', 'scripts/*.py', 'scripts/*.sh') }}
 
     # Prepare the worktree using the same entry point contributors run.
     - name: Initialize worktree

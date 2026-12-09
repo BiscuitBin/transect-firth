@@ -7,7 +7,6 @@ on:
     # `null`, `on`, or `1.0` as non-strings.
     branches: ['main']
   workflow_dispatch:
-  workflow_call:
 
 # Read-only: CI runs the gate and nothing here publishes, comments, or writes
 # repository state.
@@ -62,6 +61,12 @@ jobs:
           LEG_OS: ${{ matrix.os }}
           LEG_PYTHON: ${{ matrix.python-version }}
         run: printf '%s\n' "gate-ok-${LEG_OS}-py${LEG_PYTHON}" > "${SIGNAL_DIR}/gate-ok-${LEG_OS}-py${LEG_PYTHON}"
+      # Intentionally omits `github.run_attempt` from the artifact name so
+      # "Re-run failed jobs" keeps already-green legs' signals valid without
+      # re-running them (`overwrite: true` handles re-running a leg cleanly;
+      # a single-job re-run of a previously green leg retains its prior signal
+      # if cancelled before runner assignment, an accepted trade-off to avoid
+      # granting `actions: read` for Jobs API queries).
       - name: Upload leg success signal
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
