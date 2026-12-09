@@ -1,0 +1,38 @@
+name: Vulnerability Audit
+
+on:
+  pull_request:
+  schedule:
+    # Weekly on Mondays at 04:15 UTC (after Renovate's early-Monday window).
+    - cron: '15 4 * * 1'
+  workflow_dispatch:
+
+# Read-only: auditing inspects pyproject.toml and uv.lock and queries public
+# advisory metadata over the network without mutating repository state.
+permissions:
+  contents: read
+
+# Cancel superseded runs on pull requests, while keeping scheduled and manual
+# audit runs isolated so they are never cancelled.
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Informational security audit; branch protection on `main` requires only CI's
+# `check` job, so this workflow is intentionally not a required check.
+jobs:
+  audit:
+    name: audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv and just
+        uses: ./.github/actions/setup
+        with:
+          initialize: 'false'
+      - name: Audit locked dependencies
+        run: just audit

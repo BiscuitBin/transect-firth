@@ -42,6 +42,7 @@ Add each new record to the index below.
 | [0006](0006-structured-concurrency.md) | Accepted | Structured concurrency (`anyio` task groups, threads, processes, cancel scopes) |
 | [0007](0007-test-doubles-and-monkeypatching.md) | Accepted | Test doubles and monkeypatching (no mocks; `httpx2` transports; hand-written fakes; `# monkeypatch:` marker) |
 | [0008](0008-commit-hooks-and-text-hygiene.md) | Accepted | Commit hooks, secret scanning (`gitleaks` over `ripsecrets`), `taplo`, and text hygiene |
+| [0009](0009-vulnerability-audit-and-renovate.md) | Accepted | Vulnerability audit (`just audit`, non-required workflow) and Renovate dependency updates |
 
 ### Planned records (owned by other tickets)
 

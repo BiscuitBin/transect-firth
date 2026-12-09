@@ -1,0 +1,158 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "schedule:earlyMondays"
+  ],
+  "dependencyDashboardApproval": true,
+  "automerge": false,
+  "updateNotScheduled": false,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "dependencyDashboardApproval": true,
+    "schedule": [
+      "* 0-3 * * 1"
+    ],
+    "automerge": false
+  },
+  "pyenv": {
+    "enabled": false
+  },
+  "pre-commit": {
+    "enabled": false
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "* 0-3 * * 1"
+    ],
+    "dependencyDashboardApproval": true,
+    "automerge": false
+  },
+  "packageRules": [
+    {
+      "description": "requires-python in pyproject.toml is moved by hand only (decision 0002).",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchDepTypes": [
+        "requires-python"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Group astral-sh/uv across pyproject.toml [tool.uv] required-version and .github/actions/setup/action.yml.",
+      "matchPackageNames": [
+        "astral-sh/uv"
+      ],
+      "groupName": "uv"
+    },
+    {
+      "description": "lycheeverse/lychee prefixes CLI tags with lychee- while pre-commit comments record # vX.Y.Z.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDepTypes": [
+        "prek-hook"
+      ],
+      "matchPackageNames": [
+        "lycheeverse/lychee"
+      ],
+      "extractVersion": "^lychee-(?<version>v\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "description": "Group lychee hook commit and LYCHEE_VERSION because scripts/install_hooks.py requires them to match.",
+      "matchPackageNames": [
+        "lycheeverse/lychee"
+      ],
+      "groupName": "lychee"
+    },
+    {
+      "description": "Group markdownlint-cli2 across .pre-commit-config.yaml and .pre-commit-fix.yaml.",
+      "matchPackageNames": [
+        "DavidAnson/markdownlint-cli2"
+      ],
+      "groupName": "markdownlint-cli2"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track [tool.uv] required-version in pyproject.toml alongside astral-sh/setup-uv.",
+      "managerFilePatterns": [
+        "/(^|/)pyproject\\.toml$/"
+      ],
+      "matchStringsStrategy": "recursive",
+      "matchStrings": [
+        "(?m)^\\[tool\\.uv\\](?:[ \\t]*#[^\\r\\n]*)?\\r?\\n(?:[^\\[\\r\\n][^\\r\\n]*\\r?\\n|\\r?\\n)*(?:[^\\[\\r\\n][^\\r\\n]*)?",
+        "(?m)^(?<indentation>[ \\t]*)required-version[ \\t]*=[ \\t]*\"==(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "astral-sh/uv",
+      "depTypeTemplate": "uv-required-version",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver",
+      "autoReplaceStringTemplate": "{{{indentation}}}required-version = \"=={{{newValue}}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track SHA-pinned third-party prek hook commits and # vX.Y.Z comments in .pre-commit-config.yaml and .pre-commit-fix.yaml.",
+      "managerFilePatterns": [
+        "/(^|/)\\.pre-commit-(?:config|fix)\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "(?m)^(?<indentation>[ \\t]*)- repo: https://github\\.com/(?<depName>[^/\\s]+/[^/\\s]+?)(?:\\.git)?[ \\t]*\\r?\\n[ \\t]*rev: (?<currentDigest>[0-9a-f]{40})[ \\t]+#[ \\t]*(?<currentValue>v[0-9][0-9.]*)"
+      ],
+      "depTypeTemplate": "prek-hook",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "{{{indentation}}}- repo: https://github.com/{{{depName}}}\n{{{indentation}}}  rev: {{{newDigest}}} # {{{newValue}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Track LYCHEE_VERSION argument in .pre-commit-config.yaml.",
+      "managerFilePatterns": [
+        "/(^|/)\\.pre-commit-config\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "(?m)^(?<indentation>[ \\t]*)-[ \\t]+LYCHEE_VERSION=(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "depNameTemplate": "lycheeverse/lychee",
+      "depTypeTemplate": "lychee-version",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^lychee-v(?<version>\\d+\\.\\d+\\.\\d+)$",
+      "versioningTemplate": "semver",
+      "autoReplaceStringTemplate": "{{{indentation}}}- LYCHEE_VERSION={{{newValue}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Track pinned tamasfe/taplo CLI release version in scripts/install_hooks.py.",
+      "managerFilePatterns": [
+        "/(^|/)scripts/install_hooks\\.py$/"
+      ],
+      "matchStrings": [
+        "(?m)^TAPLO_VERSION = \"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "tamasfe/taplo",
+      "depTypeTemplate": "taplo-version",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)$",
+      "versioningTemplate": "semver",
+      "autoReplaceStringTemplate": "TAPLO_VERSION = \"{{{newValue}}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track pinned rust-just CLI installed by CI composite setup action.",
+      "managerFilePatterns": [
+        "/^\\.github/(?:actions|workflows)/.+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "(?m)^(?<indentation>[ \\t]*)uv tool install rust-just==(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "depNameTemplate": "rust-just",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440",
+      "autoReplaceStringTemplate": "{{{indentation}}}uv tool install rust-just=={{{newValue}}}"
+    }
+  ]
+}

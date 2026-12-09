@@ -117,3 +117,9 @@ check:
         toml-check \
         lint \
         py-test
+
+# ------------------------------------------------------------------ audit ---
+
+# Check locked dependencies for known vulnerabilities (requires network; excluded from check).
+audit:
+    uv audit --locked
