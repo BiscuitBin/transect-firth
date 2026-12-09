@@ -976,3 +976,107 @@ async def test_uv_version_pin_holds_under_uv_no_config_and_config_file(tmp_path:
     assert direct_proc.returncode != 0
     assert "0.13.13" in direct_err
     assert "0.13.6" in direct_err
+
+
+async def test_check_clears_inherited_pytest_env_while_py_test_accepts_args(
+    tmp_path: Path,
+) -> None:
+    """Inherited `PYTEST_*` vars cannot alter `just check`, while `just py-test` keeps args."""
+    repo = await _init_repo(tmp_path / "repo")
+    await anyio.Path(repo / ".gitignore").write_text(
+        ".cache/\n.pytest_cache/\n__pycache__/\n*.py[cod]\n",
+        encoding="utf-8",
+    )
+    await anyio.Path(repo / "scripts").mkdir(exist_ok=True)
+    await anyio.Path(repo / "tests").mkdir(exist_ok=True)
+    shutil.copy2(CHECK_SCRIPT, repo / "scripts" / "check.py")
+
+    await anyio.Path(repo / "pytest.ini").write_text(
+        "[pytest]\naddopts = -ra --strict-config --strict-markers\ntestpaths = tests\n",
+        encoding="utf-8",
+    )
+    python_quoted = shlex.quote(sys.executable)
+    await anyio.Path(repo / "Justfile").write_text(
+        "set positional-arguments := true\n"
+        'set shell := ["sh", "-eu", "-c"]\n\n'
+        "py-test *args:\n"
+        f'    {python_quoted} -m pytest ${{1+"$@"}}\n\n'
+        "check:\n"
+        f"    {python_quoted} -I -S -B scripts/check.py "
+        '--just "{{just_executable()}}" py-test\n',
+        encoding="utf-8",
+    )
+    test_file = repo / "tests" / "test_sample.py"
+    await anyio.Path(test_file).write_text(
+        "import pytest\n\n"
+        "@pytest.mark.anyio\n"
+        "async def test_passing() -> None:\n"
+        "    assert True\n\n"
+        "def test_failing() -> None:\n"
+        "    assert False\n",
+        encoding="utf-8",
+    )
+    await run_git(
+        repo,
+        "add",
+        ".gitignore",
+        "Justfile",
+        "pytest.ini",
+        "scripts/check.py",
+        "tests/test_sample.py",
+    )
+    await run_git(repo, "commit", "-m", "add pytest fixture")
+
+    # Explicit args to `just py-test` still filter as requested.
+    explicit_proc = await anyio.run_process(
+        [_just_bin(), "py-test", "-k", "test_passing"],
+        cwd=repo,
+        env=isolated_git_env(),
+        check=False,
+    )
+    explicit_out = explicit_proc.stdout.decode("utf-8", errors="replace")
+    assert explicit_proc.returncode == 0, explicit_out
+    assert "2 passed" in explicit_out
+    assert "1 deselected" in explicit_out
+
+    # Inherited `PYTEST_ADDOPTS` cannot hide `test_failing` from `just check`.
+    failing_check = await anyio.run_process(
+        [_just_bin(), "check"],
+        cwd=repo,
+        env=isolated_git_env({"PYTEST_ADDOPTS": "-k test_passing"}),
+        check=False,
+    )
+    failing_out = failing_check.stdout.decode("utf-8", errors="replace")
+    failing_err = failing_check.stderr.decode("utf-8", errors="replace")
+    assert failing_check.returncode == 1, f"stdout:\n{failing_out}\nstderr:\n{failing_err}"
+    assert "test_failing" in failing_out
+    assert "1 failed" in failing_out
+    assert "deselected" not in failing_out
+
+    # Once `test_failing` is removed, `just check` runs the full suite and passes even under
+    # inherited `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, and `PYTEST_DISABLE_PLUGIN_AUTOLOAD`.
+    await anyio.Path(test_file).write_text(
+        "import pytest\n\n"
+        "@pytest.mark.anyio\n"
+        "async def test_passing() -> None:\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    passing_env = isolated_git_env(
+        {
+            "PYTEST_ADDOPTS": "-k does_not_match_anything",
+            "PYTEST_PLUGINS": "transect_nonexistent_plugin_for_test",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        },
+    )
+    passing_check = await anyio.run_process(
+        [_just_bin(), "check"],
+        cwd=repo,
+        env=passing_env,
+        check=False,
+    )
+    passing_out = passing_check.stdout.decode("utf-8", errors="replace")
+    passing_err = passing_check.stderr.decode("utf-8", errors="replace")
+    assert passing_check.returncode == 0, f"stdout:\n{passing_out}\nstderr:\n{passing_err}"
+    assert "2 passed" in passing_out
+    assert "deselected" not in passing_out

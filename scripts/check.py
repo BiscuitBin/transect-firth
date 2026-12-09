@@ -125,6 +125,8 @@ def _step_env(repo_root: Path, just_bin: str) -> dict[str, str]:
     env = _git_env()
     for var in _CONFLICTING_UV_ENV_VARS:
         env.pop(var, None)
+    for var in [key for key in env if key.startswith("PYTEST_")]:
+        env.pop(var, None)
     env["UV_PROJECT_ENVIRONMENT"] = str(repo_root / ".venv")
     env["UV_OFFLINE"] = "1"
     env["JUST_EXECUTABLE"] = just_bin
