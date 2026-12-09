@@ -1,0 +1,37 @@
+# macOS Finder directory metadata.
+.DS_Store
+# Local environment variable overrides.
+.env
+# Environment-specific dotenv overrides.
+.env.*
+# Tracked example dotenv template.
+!.env.example
+
+# Scratch space for agents and contributors (tickets live in tracked .scratch/).
+ai_tmp/
+
+# Python bytecode cache directories.
+__pycache__/
+# Compiled Python bytecode files.
+*.py[cod]
+# Pytest cache directory.
+.pytest_cache/
+# Mypy incremental cache directory.
+.mypy_cache/
+# Ruff lint and format cache directory.
+.ruff_cache/
+# Per-worktree uv virtual environment.
+.venv/
+# Coverage data file (written by coverage runs).
+.coverage
+# Parallel coverage data files from subprocess runs.
+.coverage.*
+
+# Wheel and sdist distribution outputs.
+dist/
+# Packaging build directory.
+build/
+# Setuptools/PEP 517 egg-info metadata directories.
+*.egg-info/
+# Generated wheel smoke-test and report directory.
+target/

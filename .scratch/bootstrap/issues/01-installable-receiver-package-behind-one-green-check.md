@@ -1,6 +1,6 @@
 # 01: Installable receiver package behind one green check
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** None (can start immediately)
 
@@ -10,26 +10,26 @@
 
 ## Package
 
-- [ ] Distribution `transect-firth`, import package `transect_firth`, console script `transect-firth`. These names are an assumption the maintainer can overturn; if they have, use theirs everywhere
-- [ ] Uses a src layout and ships `py.typed`. `requires-python = ">=3.14"`. The tooling interpreter (`.python-version`) is 3.15
-- [ ] Carries the Apache-2.0 licence file and metadata. The copyright holder is Steven Cutting, as in pachinko_client; ask the maintainer if that is not settled
-- [ ] The version is written in exactly one place. `transect-firth --version` and `python -m transect_firth --version` print it, and `transect_firth.__version__` exposes it
-- [ ] The entry point uses stdlib `argparse`, in the module `transect_firth.cli`. `transect_firth/__main__.py` only calls it. No CLI framework is added: spike 02 (`.scratch/receiver-spikes/issues/02-spike-the-server-stack.md`) chooses one
-- [ ] The package has no runtime dependencies. anyio is a dev dependency, used by the pytest plugin, until the first receiver behaviour needs it. A test proves that `import transect_firth` in a fresh interpreter loads nothing outside the standard library
-- [ ] The build backend is hatchling, exact-pinned. Development tools are exact pins in a `dev` dependency group, at the stable version current when the ticket is picked up, and the lockfile is committed. Checked 2026-12-08, re-verify at pickup: uv 0.13.13, ruff 0.17.6, mypy 2.4.1, pytest 9.2.0, anyio 4.16.0, trio 0.35.0
-- [ ] The anyio pytest plugin is active through one shared `anyio_backend` fixture in `tests/conftest.py`, parametrised over `asyncio` and `trio`. One async test runs on both backends. trio is a dev dependency only, and no file imports it (ticket 02 bans it)
-- [ ] Tests start processes only through anyio's process API (`anyio.run_process`, `anyio.open_process`), never `subprocess` or `os`, so ticket 02's bans land on a green tree. The version tests run the installed console script and `python -m transect_firth` that way, on both backends
+- [x] Distribution `transect-firth`, import package `transect_firth`, console script `transect-firth`. These names are an assumption the maintainer can overturn; if they have, use theirs everywhere
+- [x] Uses a src layout and ships `py.typed`. `requires-python = ">=3.14"`. The tooling interpreter (`.python-version`) is 3.15
+- [x] Carries the Apache-2.0 licence file and metadata. The copyright holder is Steven Cutting, as in pachinko_client; ask the maintainer if that is not settled
+- [x] The version is written in exactly one place. `transect-firth --version` and `python -m transect_firth --version` print it, and `transect_firth.__version__` exposes it
+- [x] The entry point uses stdlib `argparse`, in the module `transect_firth.cli`. `transect_firth/__main__.py` only calls it. No CLI framework is added: spike 02 (`.scratch/receiver-spikes/issues/02-spike-the-server-stack.md`) chooses one
+- [x] The package has no runtime dependencies. anyio is a dev dependency, used by the pytest plugin, until the first receiver behaviour needs it. A test proves that `import transect_firth` in a fresh interpreter loads nothing outside the standard library
+- [x] The build backend is hatchling, exact-pinned. Development tools are exact pins in a `dev` dependency group, at the stable version current when the ticket is picked up, and the lockfile is committed. Checked 2026-12-08, re-verify at pickup: uv 0.13.13, ruff 0.17.6, mypy 2.4.1, pytest 9.2.0, anyio 4.16.0, trio 0.35.0
+- [x] The anyio pytest plugin is active through one shared `anyio_backend` fixture in `tests/conftest.py`, parametrised over `asyncio` and `trio`. One async test runs on both backends. trio is a dev dependency only, and no file imports it (ticket 02 bans it)
+- [x] Tests start processes only through anyio's process API (`anyio.run_process`, `anyio.open_process`), never `subprocess` or `os`, so ticket 02's bans land on a green tree. The version tests run the installed console script and `python -m transect_firth` that way, on both backends
 
 ## One green check
 
-- [ ] `just` is the task runner. Recipes run tools through `uv run --frozen`
-- [ ] `just check` runs the lockfile check, ruff lint and format check, mypy strict and pytest, and stops at the first failure
-- [ ] `just check` fails if any step changes the worktree, and still works when there were uncommitted changes before it started. This guard is a small repository script in `scripts/`, which is the only place that may import `subprocess` (ticket 02). pachinko_client's `scripts/check.py` and smolquint's check runner show the pattern
+- [x] `just` is the task runner. Recipes run tools through `uv run --frozen`
+- [x] `just check` runs the lockfile check, ruff lint and format check, mypy strict and pytest, and stops at the first failure
+- [x] `just check` fails if any step changes the worktree, and still works when there were uncommitted changes before it started. This guard is a small repository script in `scripts/`, which is the only place that may import `subprocess` (ticket 02). pachinko_client's `scripts/check.py` and smolquint's check runner show the pattern
   - What it protects: HEAD, the index, and the content hash of every tracked file and every untracked file that isn't ignored, taken before the first step and compared after each one. Files that were already dirty are fingerprinted too, so a step that rewrites them is caught.
   - What it doesn't: generated output. Every tool that writes (coverage data, the wheel build and smoke environment, caches) writes into its own named, gitignored location, listed in one place in `.gitignore` with a comment per entry. Writing anywhere else is a failure.
-- [ ] `just format` applies automatic fixes; no check does
-- [ ] After `just initialize`, `just check` passes with no network. The hand-back proves it with outside network access actually blocked (loopback still available), not just with tools' offline flags
-- [ ] Both commands work in a fresh clone and in a secondary git worktree, and two worktrees do not share an environment
+- [x] `just format` applies automatic fixes; no check does
+- [x] After `just initialize`, `just check` passes with no network. The hand-back proves it with outside network access actually blocked (loopback still available), not just with tools' offline flags
+- [x] Both commands work in a fresh clone and in a secondary git worktree, and two worktrees do not share an environment
 
 ## Lint and type rules (state these exactly)
 
@@ -135,19 +135,19 @@ filterwarnings =
     error
 ```
 
-- [ ] The three configs above are in place, with no rule weakened or ignore added. mypy 2.4.1 prints no warning about an unrecognised option; if one is reported, the hand-back says which and why it was changed
-- [ ] `missing-copyright-notice` (CPY001) is enforced, not ignored. Every Python file, including tests, scripts and fixtures, opens with the notice below. The holder matches the LICENSE file and the package metadata, and a test or control shows that a file without the notice fails lint
+- [x] The three configs above are in place, with no rule weakened or ignore added. mypy 2.4.1 prints no warning about an unrecognised option; if one is reported, the hand-back says which and why it was changed
+- [x] `missing-copyright-notice` (CPY001) is enforced, not ignored. Every Python file, including tests, scripts and fixtures, opens with the notice below. The holder matches the LICENSE file and the package metadata, and a test or control shows that a file without the notice fails lint
 
   ```python
   # Copyright <year> Steven Cutting
   # SPDX-License-Identifier: Apache-2.0
   ```
 
-- [ ] Every inline suppression names its rule by name and gives a reason: `# ruff: ignore[rule-name]  reason`, `# type: ignore[code]  reason`. Every per-file ignore carries a comment with the rule's code and the reason
-- [ ] No other type checker (pyright, basedpyright, ty) is added
+- [x] Every inline suppression names its rule by name and gives a reason: `# ruff: ignore[rule-name]  reason`, `# type: ignore[code]  reason`. Every per-file ignore carries a comment with the rule's code and the reason
+- [x] No other type checker (pyright, basedpyright, ty) is added
 
 ## Before hand-back
 
-- [ ] Rebase onto the current `main`. Resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, `scripts/ruff.toml`, `tach.toml`, the hook configs, the check sequence) by keeping every gate already on `main`, then re-run `just check`
-- [ ] Request two adversarial reviews of the branch against `main`: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Fix or rebut each finding, and list each with its verdict and its reviewer
-- [ ] The hand-back shows each check failing on a deliberate violation, then passing once it is removed
+- [x] Rebase onto the current `main`. Resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, `scripts/ruff.toml`, `tach.toml`, the hook configs, the check sequence) by keeping every gate already on `main`, then re-run `just check`
+- [x] Request two adversarial reviews of the branch against `main`: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Fix or rebut each finding, and list each with its verdict and its reviewer
+- [x] The hand-back shows each check failing on a deliberate violation, then passing once it is removed

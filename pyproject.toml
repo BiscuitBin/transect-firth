@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "transect-firth"
+# Static: hatchling writes it into metadata, and transect_firth.__version__ reads it
+# back through importlib.metadata, so this line is the only copy.
+version = "0.0.0"
+description = "MVP HTTP receiver for Transect DuckDB database files."
+readme = "README.md"
+requires-python = ">=3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Steven Cutting" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Typing :: Typed",
+]
+dependencies = []
+
+[project.scripts]
+transect-firth = "transect_firth.cli:main"
+
+[project.urls]
+Repository = "https://github.com/BiscuitBin/transect-firth"
+
+[dependency-groups]
+# Exact pins at current stable versions; uv.lock locks all transitives too.
+dev = [
+  "anyio==4.16.0",
+  "mypy==2.4.1",
+  "pytest==9.2.0",
+  "ruff==0.17.6",
+  "trio==0.35.0",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+required-version = "==0.13.13"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/transect_firth"]
+
+[tool.hatch.build.targets.sdist]
+# Explicit allowlist so tickets, CI config, fixtures, and scratch files never enter the sdist.
+only-include = [
+  "LICENSE",
+  "README.md",
+  "pyproject.toml",
+  "src/transect_firth",
+  "tests",
+]
+exclude = [
+  "tests/fixtures/",
+]
