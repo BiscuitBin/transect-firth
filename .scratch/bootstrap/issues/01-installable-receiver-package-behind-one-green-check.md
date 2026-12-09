@@ -1,6 +1,6 @@
 # 01: Installable receiver package behind one green check
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 **Blocked by:** None (can start immediately)
 
