@@ -660,3 +660,93 @@ async def test_handles_unborn_detached_and_branch_switch_head(tmp_path: Path) ->
     await run_git(repo, "checkout", "--detach", "HEAD")
     detached_result = await _run_check(repo, noop_just, "noop")
     assert detached_result.returncode == 0, detached_result.stderr
+
+
+async def test_ignores_inherited_git_vars_across_linked_worktrees(tmp_path: Path) -> None:
+    """Conflicting `GIT_*` vars from a sibling linked worktree cannot misdirect checks."""
+    primary = await _init_repo(tmp_path / "primary")
+    secondary = tmp_path / "secondary"
+    await run_git(primary, "worktree", "add", "-b", "wt-linked", str(secondary))
+    secondary_gitdir_proc = await run_git(secondary, "rev-parse", "--git-dir")
+    secondary_gitdir = secondary_gitdir_proc.stdout.strip()
+
+    poison_from_primary = {
+        "GIT_DIR": str(primary / ".git"),
+        "GIT_WORK_TREE": str(primary),
+        "GIT_INDEX_FILE": str(primary / ".git" / "index"),
+    }
+    poison_from_secondary = {
+        "GIT_DIR": secondary_gitdir,
+        "GIT_WORK_TREE": str(secondary),
+        "GIT_INDEX_FILE": str(Path(secondary_gitdir) / "index"),
+    }
+
+    noop_just = _make_fake_just(tmp_path, "import sys; sys.exit(0)\n")
+    ok_secondary = await _run_check(secondary, noop_just, "noop", extra_env=poison_from_primary)
+    assert ok_secondary.returncode == 0, ok_secondary.stderr
+    ok_primary = await _run_check(primary, noop_just, "noop", extra_env=poison_from_secondary)
+    assert ok_primary.returncode == 0, ok_primary.stderr
+
+    dirty_just = _make_fake_just(
+        tmp_path,
+        """
+from pathlib import Path
+Path("tracked.txt").write_text("mutated-in-target-worktree\\n", encoding="utf-8")
+""",
+    )
+    bad_secondary = await _run_check(secondary, dirty_just, "dirty", extra_env=poison_from_primary)
+    assert bad_secondary.returncode != 0
+    assert "tracked.txt" in bad_secondary.stderr
+
+    bad_primary = await _run_check(primary, dirty_just, "dirty", extra_env=poison_from_secondary)
+    assert bad_primary.returncode != 0
+    assert "tracked.txt" in bad_primary.stderr
+
+
+async def test_fails_when_step_creates_nested_gitignore_hiding_files(tmp_path: Path) -> None:
+    """A step cannot hide output by creating a nested directory with its own `*` `.gitignore`."""
+    repo = await _init_repo(tmp_path / "repo")
+    fake_just = _make_fake_just(
+        tmp_path,
+        """
+from pathlib import Path
+sneaky = Path("sneaky")
+sneaky.mkdir()
+(sneaky / ".gitignore").write_text("*\\n", encoding="utf-8")
+(sneaky / "payload.txt").write_text("hidden\\n", encoding="utf-8")
+""",
+    )
+
+    result = await _run_check(repo, fake_just, "nested-gitignore-leak")
+
+    assert result.returncode != 0
+    assert "sneaky/.gitignore" in result.stderr
+    assert "sneaky/payload.txt" in result.stderr
+
+
+async def test_fails_when_step_mutates_resolve_undo_records(tmp_path: Path) -> None:
+    """Clearing index resolve-undo records without changing stage/worktree fails the check."""
+    repo = await _init_repo(tmp_path / "repo")
+    await run_git(repo, "checkout", "-q", "-b", "conflict-side")
+    await anyio.Path(repo / "tracked.txt").write_text("side-branch\n", encoding="utf-8")
+    await run_git(repo, "commit", "-am", "side change")
+    await run_git(repo, "checkout", "-q", "-")
+    await anyio.Path(repo / "tracked.txt").write_text("main-branch\n", encoding="utf-8")
+    await run_git(repo, "commit", "-am", "main change")
+
+    merge_proc = await run_git(repo, "merge", "conflict-side", check_ok=False)
+    assert merge_proc.returncode != 0
+    await anyio.Path(repo / "tracked.txt").write_text("resolved\n", encoding="utf-8")
+    await run_git(repo, "add", "tracked.txt")
+
+    before_reuc = await run_git(repo, "ls-files", "-z", "--resolve-undo")
+    assert before_reuc.stdout
+
+    clear_just = _make_shell_just(
+        tmp_path,
+        f"{shlex.quote(git_bin())} update-index --clear-resolve-undo",
+    )
+    result = await _run_check(repo, clear_just, "clear-resolve-undo")
+
+    assert result.returncode != 0
+    assert "index" in result.stderr.lower()

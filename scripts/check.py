@@ -46,7 +46,7 @@ class WorktreeSnapshot:
     """Content-addressed snapshot of a git worktree, its index, and HEAD."""
 
     head: tuple[str, str]
-    index: tuple[bytes, bytes, tuple[tuple[bytes, bytes], ...]]
+    index: tuple[bytes, bytes, tuple[tuple[bytes, bytes], ...], bytes]
     files: dict[str, tuple[str, ...]]
 
 
@@ -277,19 +277,26 @@ def _snapshot_worktree(git_bin: str, repo_root: Path) -> WorktreeSnapshot:
         msg = f"check: failed to read git index debug flags: {detail}"
         raise RuntimeError(msg)
 
-    # Honour only repository-controlled .gitignore files, never core.excludesFile or
-    # .git/info/exclude, so undeclared outputs cannot slip past machine-local rules.
-    files_proc = _run_git(
-        git_bin,
-        repo_root,
+    resolve_undo_proc = _run_git(git_bin, repo_root, "ls-files", "-z", "--resolve-undo")
+    if resolve_undo_proc.returncode != 0:
+        detail = resolve_undo_proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"check: failed to read git index resolve-undo records: {detail}"
+        raise RuntimeError(msg)
+
+    # Honour only the repository's root .gitignore, never nested .gitignore files a step
+    # could create, core.excludesFile, or .git/info/exclude.
+    ls_args = [
         "-c",
         f"core.excludesFile={os.devnull}",
         "ls-files",
         "-z",
         "--cached",
         "--others",
-        "--exclude-per-directory=.gitignore",
-    )
+    ]
+    root_gitignore = repo_root / ".gitignore"
+    if root_gitignore.is_file():
+        ls_args.append(f"--exclude-from={root_gitignore}")
+    files_proc = _run_git(git_bin, repo_root, *ls_args)
     if files_proc.returncode != 0:
         detail = files_proc.stderr.decode("utf-8", errors="replace").strip()
         msg = f"check: failed to list worktree files: {detail}"
@@ -303,6 +310,7 @@ def _snapshot_worktree(git_bin: str, repo_root: Path) -> WorktreeSnapshot:
         index_proc.stdout,
         verbose_proc.stdout,
         _extract_index_flags(debug_proc.stdout),
+        resolve_undo_proc.stdout,
     )
     return WorktreeSnapshot(head=head, index=index, files=files)
 

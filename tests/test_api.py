@@ -7,22 +7,30 @@ import importlib.metadata
 import json
 import re
 import sys
+import sysconfig
 import tomllib
 from pathlib import Path
 
 import anyio
 import pytest
 
-# Run in a fresh isolated interpreter (`python -I`) so imports from the pytest
-# process cannot pollute `sys.modules`. Only `sys` is imported before
-# `transect_firth` so the delta reflects `import transect_firth` alone.
-_IMPORT_PROBE = """
-import sys
-
-before = set(sys.modules)
-
 import transect_firth
 
+# Run in a fresh isolated interpreter with site disabled (`python -I -S`) so no
+# `.pth` files or startup hooks can preload third-party modules before the target
+# import runs. Only stdlib paths plus the explicitly staged target path are on
+# `sys.path`.
+_IMPORT_PROBE = """
+import importlib
+import sys
+
+sys.path = [p for p in sys.path if "site-packages" not in p]
+sys.path.insert(0, sys.argv[1])
+for extra_path in sys.argv[3:]:
+    sys.path.append(extra_path)
+
+target_name = sys.argv[2]
+target_mod = importlib.import_module(target_name)
 after_modules = dict(sys.modules)
 
 import importlib.metadata
@@ -30,10 +38,11 @@ import json
 from pathlib import Path
 
 stdlib = set(sys.stdlib_module_names) | set(sys.builtin_module_names)
+allowed_roots = {target_name.partition(".")[0], "__main__"}
 
 def is_non_stdlib(mod_name: str) -> bool:
     top = mod_name.partition(".")[0]
-    if top in {"transect_firth", "__main__"}:
+    if top in allowed_roots:
         return False
     mod = after_modules.get(mod_name)
     mod_file = getattr(mod, "__file__", None)
@@ -44,20 +53,27 @@ def is_non_stdlib(mod_name: str) -> bool:
     )
     return top not in stdlib or file_in_site or path_in_site
 
-non_stdlib_added = [
+non_stdlib = [
     {"name": name, "file": getattr(after_modules.get(name), "__file__", None)}
-    for name in sorted(set(after_modules) - before)
+    for name in sorted(after_modules)
     if is_non_stdlib(name)
 ]
 
-package_dir = Path(transect_firth.__file__).resolve().parent
+target_file = getattr(target_mod, "__file__", None)
+package_dir = Path(target_file).resolve().parent if target_file is not None else None
+has_py_typed = package_dir is not None and (package_dir / "py.typed").is_file()
+metadata_version = (
+    importlib.metadata.version("transect-firth")
+    if target_name == "transect_firth"
+    else None
+)
 print(json.dumps({
-    "all": getattr(transect_firth, "__all__", None),
-    "all_type": type(getattr(transect_firth, "__all__", None)).__name__,
-    "version": getattr(transect_firth, "__version__", None),
-    "metadata_version": importlib.metadata.version("transect-firth"),
-    "has_py_typed": (package_dir / "py.typed").is_file(),
-    "non_stdlib_added": non_stdlib_added,
+    "all": getattr(target_mod, "__all__", None),
+    "all_type": type(getattr(target_mod, "__all__", None)).__name__,
+    "version": getattr(target_mod, "__version__", None),
+    "metadata_version": metadata_version,
+    "has_py_typed": has_py_typed,
+    "non_stdlib": non_stdlib,
     "modules": sorted(after_modules),
 }))
 """
@@ -67,30 +83,80 @@ SRC_PACKAGE_DIR = REPO_ROOT / "src" / "transect_firth"
 DEV_ONLY_TOP_LEVEL = frozenset({"anyio", "mypy", "pytest", "ruff", "trio"})
 
 
-async def _run_import_probe() -> dict[str, object]:
-    """Run the import probe in a fresh isolated Python interpreter via anyio.
+def _stage_isolated_package_root(tmp_path: Path) -> Path:
+    """Create a directory containing only `transect_firth` and its `.dist-info` metadata.
 
     Returns:
-        Decoded JSON report from the isolated interpreter.
+        Path to the staged directory suitable for `sys.path` under `python -I -S`.
+    """
+    pkg_file = transect_firth.__file__
+    assert pkg_file is not None
+    pkg_dir = Path(pkg_file).resolve().parent
+
+    dist = importlib.metadata.distribution("transect-firth")
+    metadata_rel = next(
+        (
+            entry
+            for entry in (dist.files or ())
+            if entry.name == "METADATA" and entry.parent.name.endswith(".dist-info")
+        ),
+        None,
+    )
+    assert metadata_rel is not None, "could not locate transect-firth .dist-info/METADATA"
+    dist_info_dir = Path(str(dist.locate_file(metadata_rel))).resolve().parent
+
+    isolated = tmp_path / "isolated_pkg"
+    isolated.mkdir(parents=True, exist_ok=True)
+    pkg_link = isolated / "transect_firth"
+    if not pkg_link.exists():
+        pkg_link.symlink_to(pkg_dir)
+    dist_link = isolated / dist_info_dir.name
+    if not dist_link.exists():
+        dist_link.symlink_to(dist_info_dir)
+    return isolated
+
+
+async def _run_isolated_import_probe(
+    search_root: Path,
+    target_name: str,
+    *extra_paths: Path,
+) -> tuple[int, dict[str, object] | None, str]:
+    """Run `_IMPORT_PROBE` under `python -I -S` via anyio.
+
+    Returns:
+        Tuple of `(returncode, decoded_report_or_none, stderr)`.
     """
     result = await anyio.run_process(
-        [sys.executable, "-I", "-c", _IMPORT_PROBE],
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            _IMPORT_PROBE,
+            str(search_root),
+            target_name,
+            *(str(path) for path in extra_paths),
+        ],
         check=False,
     )
+    stdout = result.stdout.decode("utf-8", errors="replace")
     stderr = result.stderr.decode("utf-8", errors="replace")
-    assert result.returncode == 0, stderr
-    report: dict[str, object] = json.loads(result.stdout.decode("utf-8"))
-    return report
+    report: dict[str, object] | None = json.loads(stdout) if result.returncode == 0 else None
+    return (result.returncode, report, stderr)
 
 
 @pytest.mark.anyio
-async def test_import_loads_only_standard_library() -> None:
-    """`import transect_firth` in a fresh interpreter loads nothing outside the stdlib."""
-    report = await _run_import_probe()
+async def test_import_loads_only_standard_library(tmp_path: Path) -> None:
+    """`import transect_firth` under `python -I -S` loads nothing outside the stdlib."""
+    isolated_root = _stage_isolated_package_root(tmp_path)
+    rc, report, stderr = await _run_isolated_import_probe(isolated_root, "transect_firth")
 
-    assert report["non_stdlib_added"] == []
+    assert rc == 0, stderr
+    assert report is not None
+    assert report["non_stdlib"] == []
     modules = report["modules"]
     assert isinstance(modules, list)
+    assert "site" not in modules
     assert "transect_firth.cli" not in modules
     dev_loaded = sorted(
         name for name in modules if str(name).partition(".")[0] in DEV_ONLY_TOP_LEVEL
@@ -99,10 +165,45 @@ async def test_import_loads_only_standard_library() -> None:
 
 
 @pytest.mark.anyio
-async def test_public_api_version_and_py_typed() -> None:
-    """The package exports `__version__` matching metadata and ships `py.typed`."""
-    report = await _run_import_probe()
+async def test_import_probe_fails_when_module_imports_third_party(tmp_path: Path) -> None:
+    """Negative control: the `-I -S` probe catches a module that imports a third-party package."""
+    probe_dir = tmp_path / "bad_pkg_root"
+    await anyio.Path(probe_dir).mkdir()
+    await anyio.Path(probe_dir / "bad_dep.py").write_text("import anyio\n", encoding="utf-8")
 
+    # Without site-packages, importing a third-party dependency fails immediately.
+    isolated_rc, isolated_report, isolated_err = await _run_isolated_import_probe(
+        probe_dir,
+        "bad_dep",
+    )
+    assert isolated_rc != 0
+    assert isolated_report is None
+    assert "ModuleNotFoundError" in isolated_err
+    assert "anyio" in isolated_err
+
+    # Even when site-packages is explicitly exposed, the full sys.modules audit flags anyio.
+    purelib = Path(sysconfig.get_path("purelib"))
+    exposed_rc, exposed_report, exposed_err = await _run_isolated_import_probe(
+        probe_dir,
+        "bad_dep",
+        purelib,
+    )
+    assert exposed_rc == 0, exposed_err
+    assert exposed_report is not None
+    non_stdlib = exposed_report["non_stdlib"]
+    assert isinstance(non_stdlib, list)
+    flagged_names = {entry["name"] for entry in non_stdlib if isinstance(entry, dict)}
+    assert "anyio" in flagged_names
+
+
+@pytest.mark.anyio
+async def test_public_api_version_and_py_typed(tmp_path: Path) -> None:
+    """The package exports `__version__` matching metadata and ships `py.typed`."""
+    isolated_root = _stage_isolated_package_root(tmp_path)
+    rc, report, stderr = await _run_isolated_import_probe(isolated_root, "transect_firth")
+
+    assert rc == 0, stderr
+    assert report is not None
     expected = importlib.metadata.version("transect-firth")
     assert report["all"] == ["__version__"]
     assert report["all_type"] == "list"
@@ -136,6 +237,7 @@ def test_package_metadata_license_and_python_versions() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["authors"] == [{"name": author}]
     assert pyproject["project"]["dependencies"] == []
+    assert pyproject["tool"]["uv"]["required-version"] == "==0.13.13"
 
     ruff_cfg = tomllib.loads((REPO_ROOT / "ruff.toml").read_text(encoding="utf-8"))
     notice_rgx = ruff_cfg["lint"]["flake8-copyright"]["notice-rgx"]

@@ -64,8 +64,10 @@ py-test *args:
     uv run --frozen pytest ${1+"$@"}
 
 # Run every check offline, stopping at the first failure or worktree change.
+# `--no-sync` avoids syncing or rebuilding the editable install before `scripts/check.py`
+# takes its baseline worktree snapshot; guarded recipes run `uv run --frozen` afterwards.
 check:
-    UV_OFFLINE=1 uv run --frozen python scripts/check.py --just "{{just_executable()}}" \
+    UV_OFFLINE=1 uv run --frozen --no-sync python scripts/check.py --just "{{just_executable()}}" \
         lock-check \
         py-lint \
         py-typecheck \
