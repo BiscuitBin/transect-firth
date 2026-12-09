@@ -4,7 +4,7 @@ Short records of architectural and tooling choices that a future contributor mig
 
 ## Format
 
-Create a file named `NNNN-slug.md` using the next four-digit number. Never renumber existing accepted records; to change a decision, add a new record and mark the old one `Superseded` with a link to its replacement.
+Create a file named `NNNN-slug.md` using the next four-digit number. Never renumber existing accepted records. A `Proposed` record transitions in place to `Accepted` once approved by the maintainer (or `Superseded` if rejected or replaced); to change an `Accepted` decision, add a new record and mark the old one `Superseded` with a link to its replacement.
 
 `Status` is one of `Proposed`, `Accepted`, or `Superseded`. Keep each record short and use this structure:
 
@@ -42,7 +42,7 @@ Add each new record to the index below.
 
 ### Planned records (owned by other tickets)
 
-Other bootstrap and spike tickets author and number these records when they land (taking the next available `NNNN` number on rebase):
+Other bootstrap and spike tickets author and number these records when they land (taking the next available `NNNN` number on rebase, adding the row to `## Index`, and removing their planned row below):
 
 | Owner | Status when opened | Planned decision record |
 | --- | --- | --- |

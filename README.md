@@ -1,6 +1,6 @@
 # transect-firth
 
-`transect-firth` is the MVP HTTP receiver for [Transect](https://github.com/BiscuitBin/transect): the service that Transect's client pushes closed DuckDB database files to. It is separate from Transect's test receiver, which lives inside Transect's own test suite.
+`transect-firth` is the MVP HTTP receiver (a first collector; see [docs/terminology.md](docs/terminology.md)) for [Transect](https://github.com/BiscuitBin/transect): the service that Transect's client pushes closed DuckDB database files to. It is separate from Transect's test receiver, which lives inside Transect's own test suite.
 
 ## Status
 

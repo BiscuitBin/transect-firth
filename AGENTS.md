@@ -2,7 +2,7 @@
 
 `AGENTS.md` is the single source of agent instructions for `transect-firth` (`CLAUDE.md` contains only `@AGENTS.md`).
 
-`transect-firth` is the MVP HTTP receiver for [Transect](https://github.com/BiscuitBin/transect): the service that Transect's client pushes closed DuckDB database files to. It is not Transect's test receiver, which lives in Transect's own tests. Today only the installable package skeleton (`transect_firth.__version__`, `transect-firth --version`, `python -m transect_firth --version`, `--help`) and developer tooling exist; do not add receiver behaviour unless a ticket asks for it.
+`transect-firth` is the MVP HTTP receiver (a first collector; see [docs/terminology.md](docs/terminology.md)) for [Transect](https://github.com/BiscuitBin/transect): the service that Transect's client pushes closed DuckDB database files to. It is not Transect's test receiver, which lives in Transect's own tests. Today only the installable package skeleton (`transect_firth.__version__`, `transect-firth --version`, `python -m transect_firth --version`, `--help`) and developer tooling exist; do not add receiver behaviour unless a ticket asks for it.
 
 The push contract belongs to Transect ([ticket 40's hand-back](https://github.com/BiscuitBin/transect/blob/7937dd912b361bfd509d9b732d189fcbc9136566/.scratch/client-spec/issues/40-decide-the-hand-over-and-the-test-receiver.md), `BiscuitBin/transect` at `7937dd9`). Any change to what Transect's client sends or expects is a Transect-side decision for the maintainer.
 
@@ -12,7 +12,7 @@ Run `just initialize` once in a fresh clone or worktree to prepare everything `j
 
 `Justfile` is the single interface for project tasks. Run `just --list` (or read [Justfile](Justfile)) for the current recipes instead of relying on a copy here.
 
-"Done" means `just check` passes. `just check` runs offline, stops at the first failure, and fails if any step changes `HEAD`, the git index, or any tracked or non-ignored file. Checks never modify files; use the formatting or repair recipe in [Justfile](Justfile) for automatic fixes. Never weaken, skip, or disable a check to make it pass.
+"Done" means `just check` passes. `just check` runs offline, stops at the first failure, and fails if any step changes `HEAD`, the git index, or any tracked or non-ignored file. Checks never modify files; use `just format` (and any repair recipe listed by `just --list`) for automatic fixes. Never weaken, skip, or disable a check to make it pass.
 
 ## Worktrees, tickets, and scratch space
 

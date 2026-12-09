@@ -6,7 +6,7 @@ Accepted
 
 ## Context
 
-`transect-firth` is a Python HTTP receiver service developed across Linux and macOS (including Apple Silicon). Contributors and agents need reproducible, isolated per-worktree environments, a single offline entry point for checks that cannot silently mutate the worktree, and commit-time hooks that run the same hygiene checks as the repository-wide gate.
+`transect-firth` is a Python HTTP receiver service (the MVP collector for Transect) developed across Linux and macOS (including Apple Silicon). Contributors and agents need reproducible, isolated per-worktree environments, a single offline entry point for checks that cannot silently mutate the worktree, and commit-time hooks that run the same hygiene checks as the repository-wide gate.
 
 ## Decision
 
@@ -17,6 +17,6 @@ Accepted
 
 ## Consequences
 
-- Contributors only install `git`, the pinned `uv`, and `just` globally; `just initialize` provisions the Python interpreter, `.venv`, and hook environments inside each worktree.
+- Contributors only install `git`, the pinned `uv`, and `just` globally; `just initialize` creates this worktree's `.venv` and warms caches (`uv` manages Python interpreters in its shared install directory, and bootstrap ticket 05 adds `prek` hook-environment preparation).
 - Two git worktrees never share a virtual environment, preventing cross-branch state leaks.
 - Pure-Python packaging with `hatchling` stays simple while the package itself contains no compiled extensions; adding native extensions later would require revisiting the build backend.
