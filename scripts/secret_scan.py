@@ -183,7 +183,15 @@ def _list_differing_staged_blobs(git_bin: str, repo_root: Path) -> list[tuple[st
     Raises:
         RuntimeError: If Git index inspection fails.
     """
-    diff_proc = _run_git(git_bin, repo_root, "diff-files", "--name-only", "-z")
+    diff_proc = _run_git(
+        git_bin,
+        repo_root,
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+    )
     if diff_proc.returncode != 0:
         detail = diff_proc.stderr.decode("utf-8", errors="replace").strip()
         msg = f"secret-scan: failed to diff index against worktree: {detail}"
