@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tarfile
@@ -628,26 +629,38 @@ async def test_install_hooks_strips_tokens_and_env_from_prek_subprocesses(tmp_pa
     assert "curl" not in install_text
 
     dumped = tmp_path / "prek-env.json"
-    fake_bin_dir = tmp_path / "fake-bin"
-    fake_bin_dir.mkdir()
-    fake_prek = fake_bin_dir / "prek"
-    fake_prek.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
+    fake_venv = tmp_path / "fake-venv"
+    venv_proc = await _run_proc(
+        [
+            _require_bin("uv"),
+            "venv",
+            "--offline",
+            "--no-python-downloads",
+            "--quiet",
+            "--python",
+            sys.executable,
+            str(fake_venv),
+        ],
+        cwd=tmp_path,
+    )
+    assert venv_proc.returncode == 0, venv_proc.stdout + venv_proc.stderr
+
+    helper_script = tmp_path / "record_prek.py"
+    helper_script.write_text(
+        "import json, os\n"
         f"open({str(dumped)!r}, 'w', encoding='utf-8').write(json.dumps(dict(os.environ)))\n"
         f"print({str(tmp_path / 'cache')!r})\n",
         encoding="utf-8",
     )
+    fake_prek = fake_venv / "bin" / "prek"
+    fake_prek.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(helper_script))}\n",
+        encoding="utf-8",
+    )
     fake_prek.chmod(0o755)
 
-    # Run install_hooks.py through a temporary venv whose sibling `prek` is our env recorder.
-    fake_venv_bin = tmp_path / "venv-bin"
-    fake_venv_bin.mkdir()
-    (fake_venv_bin / "python").symlink_to(sys.executable)
-    (fake_venv_bin / "prek").symlink_to(fake_prek)
-
     proc = await _run_proc(
-        [str(fake_venv_bin / "python"), str(INSTALL_HOOKS_SCRIPT), "--verify-taplo"],
+        [str(fake_venv / "bin" / "python"), str(INSTALL_HOOKS_SCRIPT), "--verify-taplo"],
         cwd=REPO_ROOT,
         extra_env={
             "GITHUB_TOKEN": "ghs_secret_do_not_send",
@@ -658,7 +671,8 @@ async def test_install_hooks_strips_tokens_and_env_from_prek_subprocesses(tmp_pa
             "PYTHONSTARTUP": "/foreign/startup.py",
         },
     )
-    assert proc.returncode == 1  # Empty cache fails closed after querying `prek cache dir`.
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert dumped.is_file(), proc.stdout + proc.stderr
     recorded: dict[str, str] = json.loads(dumped.read_text(encoding="utf-8"))
     for forbidden in (
         "GITHUB_TOKEN",
