@@ -1,0 +1,17 @@
+# Single source of truth for the Allium specification gate policy and pinned versions.
+# Read by `scripts/spec_gate.py` (invoked by `just spec-gate`) and `tests/test_specs.py`.
+# Update `[alliumpy]` together with `pyproject.toml`'s `alliumpy==...` dev pin.
+
+[policy]
+# Minimum diagnostic severity that fails the gate ("error", "warning", or "info").
+fail_on = "warning"
+# Fail on any `allium analyse` finding as well as diagnostics at or above `fail_on`.
+fail_on_findings = true
+# Default specification directory relative to the repository root.
+specs_dir = "docs/specs"
+
+[alliumpy]
+# Installed `alliumpy` distribution version (must match `pyproject.toml`).
+distribution_version = "3.6.1.post1"
+# Upstream Allium version wrapped by the pinned wheel (`alliumpy.ALLIUM_VERSION`).
+allium_version = "3.6.1"

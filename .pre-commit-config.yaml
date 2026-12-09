@@ -88,6 +88,13 @@ repos:
         pass_filenames: false
         types: [toml]
 
+      - id: spec-gate
+        name: Allium spec gate
+        entry: just spec-gate
+        language: system
+        pass_filenames: false
+        files: ^(.*\.allium|docs/specs/spec-gate\.toml)$
+
   # Use the checker's own repository rather than the npm wrapper, which
   # downloads an unpinned binary on first run and races across prek processes.
   - repo: https://github.com/editorconfig-checker/editorconfig-checker

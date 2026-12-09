@@ -90,6 +90,10 @@ py-typecheck-hook:
 toml-check:
     uv run --frozen python scripts/check_toml.py
 
+# Run the Allium specification gate offline over docs/specs/ (or optional paths).
+spec-gate *paths:
+    uv run --frozen --offline python scripts/spec_gate.py ${1+"$@"}
+
 # Run all pre-commit hooks across the repository without modifying files.
 lint:
     uv run --frozen python scripts/install_hooks.py --verify-lychee
@@ -115,6 +119,7 @@ check:
         py-lint \
         py-typecheck \
         toml-check \
+        spec-gate \
         lint \
         py-test
 

@@ -58,6 +58,7 @@ REQUIRED_REPORT_HOOK_IDS = (
     "py-lint",
     "py-typecheck",
     "toml-check",
+    "spec-gate",
     "editorconfig-checker",
     "markdownlint-cli2",
     "typos",
@@ -277,6 +278,7 @@ async def _init_full_repo_for_gate(repo: Path) -> Path:
     (repo / "README.md").write_text("# transect-firth\n", encoding="utf-8")
     for folder in ("src", "scripts"):
         shutil.copytree(REPO_ROOT / folder, repo / folder)
+    shutil.copytree(REPO_ROOT / "docs" / "specs", repo / "docs" / "specs")
     tests_dir = repo / "tests"
     tests_dir.mkdir()
     (tests_dir / "test_smoke.py").write_text(
@@ -472,6 +474,7 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     assert text.index("id: detect-private-key") < text.index("id: staged-secret-scan")
     assert text.index("id: staged-secret-scan") < text.index("id: check-added-large-files")
     assert text.index("id: staged-secret-scan") < text.index("id: py-lint")
+    assert text.index("id: staged-secret-scan") < text.index("id: spec-gate")
     assert text.index("id: staged-secret-scan") < text.index("id: typos")
     assert text.index("id: verify-lychee") < text.index("id: lychee")
 

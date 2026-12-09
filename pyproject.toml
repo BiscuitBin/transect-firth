@@ -31,6 +31,7 @@ Repository = "https://github.com/BiscuitBin/transect-firth"
 [dependency-groups]
 # Exact pins at current stable versions; uv.lock locks all transitives too.
 dev = [
+  "alliumpy==3.6.1.post1",
   "anyio==4.16.0",
   "mypy==2.4.1",
   "prek==0.6.1",
