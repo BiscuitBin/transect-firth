@@ -42,7 +42,7 @@ Transect's sources at `7937dd9` use both **collector** and **receiver**:
 - **Client-spec context** ([`.scratch/client-spec/CONTEXT.md#L32`](https://github.com/BiscuitBin/transect/blob/7937dd912b361bfd509d9b732d189fcbc9136566/.scratch/client-spec/CONTEXT.md#L32), quoting the maintainer's 2026-12-07 note):
   - "The MVP is done when rows are stored locally, pushed to a minimal test receiver and confirmed by it. A real collector and object storage come later."
 
-**Status of the relationship (open question for the maintainer):** Whether `transect-firth` is *the* collector, a *first* collector (MVP receiver ahead of a larger collector), or something else (for example, the ingestion front end of a collector) has been put to the maintainer and is currently **open**. Until answered, this repository calls itself the MVP receiver for Transect.
+**Relationship (decided by the maintainer, 2026-12-09):** `transect-firth` is **a first collector** — the MVP collector for Transect. **Receiver** names its HTTP ingest role (the endpoint Transect's client pushes closed database files to). It is expected to grow into, or be replaced by, the full collector that Transect's `CONTEXT.md` says comes later.
 
 ## Words to avoid
 
