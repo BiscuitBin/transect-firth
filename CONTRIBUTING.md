@@ -53,7 +53,7 @@ Run `just initialize` again afterwards to return `.venv` to the default Python 3
 
 ### Updating dependencies
 
-Automated dependency updates arrive through [Renovate](renovate.json) on an early-Monday UTC schedule (`schedule:earlyMondays` with `updateNotScheduled: false`). Every update — regular dependency bumps, weekly [uv.lock](uv.lock) lockfile maintenance, and `vulnerabilityAlerts` suggestions — waits on the GitHub **Dependency Dashboard** issue for explicit maintainer approval before Renovate opens a pull request, and nothing merges automatically (`automerge: false`). Renovate tracks:
+Automated dependency updates arrive through [Renovate](renovate.json) on an early-Monday UTC schedule (`schedule:earlyMondays` with `updateNotScheduled: false`). Every update — regular dependency bumps, weekly [uv.lock](uv.lock) lockfile maintenance, and `vulnerabilityAlerts` suggestions — waits on the GitHub **Dependency Dashboard** issue for explicit maintainer approval before Renovate opens a pull request, and nothing merges automatically (`automerge: false`). Note that checking a Dependency Dashboard approval checkbox is an explicit schedule override in Renovate (opening that approved PR promptly rather than waiting for the next Monday window; see [decision 0009](docs/decisions/0009-vulnerability-audit-and-renovate.md)). Renovate tracks:
 
 - Python runtime dependencies, dev dependencies, and the `hatchling` build-backend pin in [pyproject.toml](pyproject.toml), plus [uv.lock](uv.lock);
 - `uv` across `[tool.uv] required-version` in [pyproject.toml](pyproject.toml) and `astral-sh/setup-uv` in [.github/actions/setup/action.yml](.github/actions/setup/action.yml) (grouped together);

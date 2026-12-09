@@ -167,22 +167,37 @@ def _extract_prek_pins(config_path: Path) -> list[tuple[str, str, str]]:
 
 
 def _check_required_managers_enabled(data: dict[str, object]) -> list[str]:
-    """Ensure built-in managers required for `pyproject.toml`, `uv.lock`, and Actions stay enabled.
+    """Ensure required managers (`pep621`, `github-actions`, `custom.regex`) stay enabled.
 
     Returns:
-        Validation error messages for disabled required managers.
+        Validation error messages for disabled or omitted required managers.
     """
+    required = ("pep621", "github-actions", "custom.regex")
     errors: list[str] = []
     disabled = _as_str_list(data.get("disabledManagers"))
     errors.extend(
         f"required manager {mgr!r} must not be in disabledManagers"
-        for mgr in ("pep621", "github-actions")
+        for mgr in (*required, "regex")
         if mgr in disabled
     )
-    for mgr in ("pep621", "github-actions"):
+    for mgr in (*required, "regex"):
         cfg = _as_dict(data.get(mgr))
         if cfg is not None and cfg.get("enabled") is False:
             errors.append(f"required manager {mgr!r} must stay enabled")
+
+    raw_enabled = data.get("enabledManagers")
+    if raw_enabled is not None:
+        if not isinstance(raw_enabled, list) or not all(
+            isinstance(item, str) for item in raw_enabled
+        ):
+            errors.append("enabledManagers must be a list of manager names")
+        elif raw_enabled:
+            enabled_set = set(raw_enabled)
+            errors.extend(
+                f"non-empty enabledManagers must include required manager {mgr!r}"
+                for mgr in required
+                if mgr not in enabled_set
+            )
     return errors
 
 
@@ -803,6 +818,13 @@ def _policy_mutations(healthy: dict[str, object]) -> list[tuple[str, dict[str, o
         ),
         ("disable-pep621", with_top("disabledManagers", value=["pep621"])),
         ("disable-github-actions", with_top("disabledManagers", value=["github-actions"])),
+        ("disable-custom-regex", with_top("disabledManagers", value=["custom.regex"])),
+        ("enabled-managers-regex-only", with_top("enabledManagers", value=["custom.regex"])),
+        (
+            "enabled-managers-missing-regex",
+            with_top("enabledManagers", value=["pep621", "github-actions"]),
+        ),
+        ("enabled-managers-non-list", with_top("enabledManagers", value="pep621")),
         ("drop-requires-python-disable", drop_req_py),
         ("drop-github-runner-disable", drop_runner),
         ("drop-lychee-match-deptypes", drop_lychee_deptype),
@@ -907,6 +929,14 @@ def test_renovate_config_validator_catches_regressions() -> None:
     """Negative controls prove Renovate contract checks catch policy or coverage regressions."""
     healthy = cast("dict[str, object]", json.loads(RENOVATE_CONFIG.read_text(encoding="utf-8")))
     assert _validate_renovate_config_data(healthy) == []
+
+    explicit_all = copy.deepcopy(healthy)
+    explicit_all["enabledManagers"] = ["pep621", "github-actions", "custom.regex"]
+    assert _validate_renovate_config_data(explicit_all) == []
+
+    empty_enabled = copy.deepcopy(healthy)
+    empty_enabled["enabledManagers"] = []
+    assert _validate_renovate_config_data(empty_enabled) == []
 
     mutations = [*_policy_mutations(healthy), *_custom_manager_mutations(healthy)]
     for label, mutated in mutations:

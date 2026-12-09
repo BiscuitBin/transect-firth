@@ -355,9 +355,10 @@ def _validate_audit_steps(steps: list[dict[str, object]]) -> list[str]:
         return [f"audit job steps must match {EXPECTED_AUDIT_STEP_NAMES!r}, got {names!r}"]
 
     errors = [
-        f"audit step {idx} must not declare 'continue-on-error'"
+        f"audit step {idx} must not declare {forbidden!r}"
         for idx, step in enumerate(steps, start=1)
-        if "continue-on-error" in step
+        for forbidden in ("continue-on-error", "if")
+        if forbidden in step
     ]
     checkout_step, setup_step, audit_step = steps
     checkout_uses = checkout_step.get("uses")
@@ -416,6 +417,7 @@ def _validate_audit_job(jobs: dict[str, object]) -> list[str]:
             job.get("runs-on") == "ubuntu-latest",
             f"audit job must run on 'ubuntu-latest', got {job.get('runs-on')!r}",
         ),
+        ("if" not in job, "audit job must not declare a conditional 'if:'"),
         (
             "continue-on-error" not in job,
             "audit job must not silence vulnerabilities with 'continue-on-error'",
@@ -561,9 +563,24 @@ def _audit_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
             ),
         ),
         ("job-named-check", healthy.replace("  audit:\n", "  check:\n")),
+        ("job-conditional-if", healthy.replace("  audit:\n", "  audit:\n    if: false\n")),
         (
             "job-continue-on-error",
             healthy.replace("  audit:\n", "  audit:\n    continue-on-error: true\n"),
+        ),
+        (
+            "setup-step-conditional-if",
+            healthy.replace(
+                "      - name: Set up uv and just\n",
+                "      - name: Set up uv and just\n        if: false\n",
+            ),
+        ),
+        (
+            "step-conditional-if",
+            healthy.replace(
+                "      - name: Audit locked dependencies\n",
+                "      - name: Audit locked dependencies\n        if: false\n",
+            ),
         ),
         (
             "step-continue-on-error",
