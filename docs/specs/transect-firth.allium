@@ -1,0 +1,229 @@
+-- allium: 3
+-- transect-firth.allium
+
+-- Scope: the installable `transect-firth` package skeleton and its command-line
+--   version entry point (`transect_firth.__version__`, `transect-firth`, and
+--   `python -m transect_firth`).
+-- Excludes:
+--   - All receiver behaviour (HTTP ingest, database file storage, confirmation,
+--     and refusal). No receiver behaviour exists yet.
+--   - Developer tooling, CI workflows, and packaging mechanics.
+-- Evidence:
+--   - pyproject.toml (`[project].version`, `[project.scripts]`)
+--   - src/transect_firth/__init__.py
+--   - src/transect_firth/cli.py
+--   - src/transect_firth/__main__.py
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+enum InvocationForm { console_script | module_entry }
+
+enum CliArgumentKind { version_flag | help_flag | no_arguments | unrecognized_arguments }
+
+enum CliOutcome { printed_version | printed_help | usage_error }
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+-- The single version metadata record shipped by the `transect-firth`
+-- distribution (`pyproject.toml` `[project].version`).
+entity PackageMetadata {
+    distribution_name: String
+    version: String
+}
+
+-- A caller executing the package or its command-line entry point.
+-- Declared internal rather than an empty `external entity` placeholder so the
+-- specification passes the warning gate cleanly (see the Allium spec gate
+-- decision record).
+entity Caller {}
+
+-- One import of `transect_firth` reading its public `__version__` attribute.
+entity VersionImport {
+    caller: Caller
+    metadata: PackageMetadata
+    exported_version: String
+
+    invariant VersionMatchesMetadata {
+        exported_version = metadata.version
+    }
+}
+
+-- One invocation of `transect-firth` or `python -m transect_firth`.
+-- Argparse-rendered help and error text is characterised by semantic predicates
+-- (usage block, listed options, and naming the unrecognized argument) rather
+-- than pinning argparse internal whitespace, while the `--version` line is exact
+-- including its trailing newline.
+entity CliInvocation {
+    caller: Caller
+    metadata: PackageMetadata
+    form: InvocationForm
+    argument_kind: CliArgumentKind
+    offending_argument: String?
+    outcome: CliOutcome
+    exit_code: Integer
+    stdout_exact_version_line: String?
+    stdout_empty: Boolean
+    stdout_is_usage_block: Boolean
+    stdout_lists_help_option: Boolean
+    stdout_lists_version_option: Boolean
+    stderr_empty: Boolean
+    stderr_contains_usage_line: Boolean
+    stderr_names_offending_argument: Boolean
+
+    invariant VersionContract {
+        outcome = printed_version implies
+            exit_code = 0 and
+            stdout_exact_version_line = metadata.distribution_name + " " + metadata.version + "\n" and
+            stdout_empty = false and
+            stderr_empty = true
+    }
+
+    invariant HelpContract {
+        outcome = printed_help implies
+            exit_code = 0 and
+            stdout_empty = false and
+            stdout_is_usage_block = true and
+            stdout_lists_help_option = true and
+            stdout_lists_version_option = true and
+            stderr_empty = true
+    }
+
+    invariant UsageErrorContract {
+        outcome = usage_error implies
+            exit_code = 2 and
+            stdout_empty = true and
+            stderr_empty = false and
+            stderr_contains_usage_line = true and
+            stderr_names_offending_argument = true and
+            offending_argument != null
+    }
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+rule ImportPackageVersion {
+    when: PackageVersionImported(caller, metadata)
+    ensures: VersionImport.created(
+        caller: caller,
+        metadata: metadata,
+        exported_version: metadata.version
+    )
+}
+
+rule PrintVersion {
+    when: CliInvoked(caller, metadata, form, argument_kind, offending_argument)
+    requires: argument_kind = version_flag
+    ensures: CliInvocation.created(
+        caller: caller,
+        metadata: metadata,
+        form: form,
+        argument_kind: argument_kind,
+        offending_argument: null,
+        outcome: printed_version,
+        exit_code: 0,
+        stdout_exact_version_line: metadata.distribution_name + " " + metadata.version + "\n",
+        stdout_empty: false,
+        stdout_is_usage_block: false,
+        stdout_lists_help_option: false,
+        stdout_lists_version_option: false,
+        stderr_empty: true,
+        stderr_contains_usage_line: false,
+        stderr_names_offending_argument: false
+    )
+}
+
+rule PrintHelp {
+    when: CliInvoked(caller, metadata, form, argument_kind, offending_argument)
+    requires: argument_kind = help_flag or argument_kind = no_arguments
+    ensures: CliInvocation.created(
+        caller: caller,
+        metadata: metadata,
+        form: form,
+        argument_kind: argument_kind,
+        offending_argument: null,
+        outcome: printed_help,
+        exit_code: 0,
+        stdout_exact_version_line: null,
+        stdout_empty: false,
+        stdout_is_usage_block: true,
+        stdout_lists_help_option: true,
+        stdout_lists_version_option: true,
+        stderr_empty: true,
+        stderr_contains_usage_line: false,
+        stderr_names_offending_argument: false
+    )
+}
+
+rule ReportUnrecognizedArguments {
+    when: CliInvoked(caller, metadata, form, argument_kind, offending_argument)
+    requires: argument_kind = unrecognized_arguments
+    requires: offending_argument != null
+    ensures: CliInvocation.created(
+        caller: caller,
+        metadata: metadata,
+        form: form,
+        argument_kind: argument_kind,
+        offending_argument: offending_argument,
+        outcome: usage_error,
+        exit_code: 2,
+        stdout_exact_version_line: null,
+        stdout_empty: true,
+        stdout_is_usage_block: false,
+        stdout_lists_help_option: false,
+        stdout_lists_version_option: false,
+        stderr_empty: false,
+        stderr_contains_usage_line: true,
+        stderr_names_offending_argument: true
+    )
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+surface PythonPackage {
+    facing caller: Caller
+
+    provides:
+        PackageVersionImported(caller, metadata)
+
+    @guarantee SingleVersionSource
+        -- `transect_firth.__version__` reads the installed `transect-firth`
+        -- distribution metadata rather than duplicating the version literal.
+
+    @guarantee StdlibOnlyImport
+        -- Importing `transect_firth` loads only modules from the Python
+        -- standard library and exposes `["__version__"]` in `__all__`.
+}
+
+surface CommandLine {
+    facing caller: Caller
+
+    provides:
+        CliInvoked(caller, metadata, form, argument_kind, offending_argument)
+
+    @guarantee EquivalentEntryPoints
+        -- `transect-firth` and `python -m transect_firth` delegate to
+        -- `transect_firth.cli.main` and produce identical stdout, stderr, and
+        -- exit codes across every invocation form.
+
+    @guarantee VersionOutputFormat
+        -- `--version` prints `transect-firth <version>\n` (including the
+        -- trailing newline) to stdout, writes nothing to stderr, and exits 0.
+
+    @guarantee HelpOutput
+        -- `--help`, `-h`, and invoking with no arguments print the same
+        -- argparse usage block (usage line, description, `-h`/`--help`, and
+        -- `--version`) to stdout, write nothing to stderr, and exit 0.
+
+    @guarantee UsageErrorOutput
+        -- Unrecognized flags or positional arguments write nothing to stdout,
+        -- write the argparse usage line followed by an unrecognized-arguments
+        -- error naming the offending argument to stderr, and exit 2.
+}

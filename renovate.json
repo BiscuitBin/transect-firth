@@ -108,6 +108,13 @@
         "DavidAnson/markdownlint-cli2"
       ],
       "groupName": "markdownlint-cli2"
+    },
+    {
+      "description": "Group alliumpy across pyproject.toml and docs/specs/spec-gate.toml so the pin and recorded versions move in one update.",
+      "matchPackageNames": [
+        "alliumpy"
+      ],
+      "groupName": "alliumpy"
     }
   ],
   "customManagers": [
@@ -186,6 +193,41 @@
       "datasourceTemplate": "pypi",
       "versioningTemplate": "pep440",
       "autoReplaceStringTemplate": "{{{indentation}}}uv tool install rust-just=={{{newValue}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Track recorded alliumpy distribution_version in docs/specs/spec-gate.toml alongside pyproject.toml.",
+      "managerFilePatterns": [
+        "/^docs/specs/spec-gate\\.toml$/"
+      ],
+      "matchStringsStrategy": "recursive",
+      "matchStrings": [
+        "(?m)^\\[alliumpy\\](?:[ \\t]*#[^\\r\\n]*)?\\r?\\n(?:[^\\[\\r\\n][^\\r\\n]*\\r?\\n|\\r?\\n)*(?:[^\\[\\r\\n][^\\r\\n]*)?",
+        "(?m)^(?<indentation>[ \\t]*)distribution_version[ \\t]*=[ \\t]*\"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+(?:\\.post[0-9]+)?)\""
+      ],
+      "depNameTemplate": "alliumpy",
+      "depTypeTemplate": "alliumpy-distribution-version",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440",
+      "autoReplaceStringTemplate": "{{{indentation}}}distribution_version = \"{{{newValue}}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track recorded upstream allium_version in docs/specs/spec-gate.toml (stripping .postN suffixes per alliumpy decision 0010).",
+      "managerFilePatterns": [
+        "/^docs/specs/spec-gate\\.toml$/"
+      ],
+      "matchStringsStrategy": "recursive",
+      "matchStrings": [
+        "(?m)^\\[alliumpy\\](?:[ \\t]*#[^\\r\\n]*)?\\r?\\n(?:[^\\[\\r\\n][^\\r\\n]*\\r?\\n|\\r?\\n)*(?:[^\\[\\r\\n][^\\r\\n]*)?",
+        "(?m)^(?<indentation>[ \\t]*)allium_version[ \\t]*=[ \\t]*\"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "alliumpy",
+      "depTypeTemplate": "alliumpy-upstream-version",
+      "datasourceTemplate": "pypi",
+      "extractVersionTemplate": "^(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)(?:\\.post[0-9]+)?$",
+      "versioningTemplate": "pep440",
+      "autoReplaceStringTemplate": "{{{indentation}}}allium_version = \"{{{newValue}}}\""
     }
   ]
 }
