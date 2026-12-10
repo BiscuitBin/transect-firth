@@ -1,6 +1,6 @@
 # 01: Spike: an embeddable or host-managed S3-compatible store for uploads
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** bootstrap 03 (Agent and contributor guide, terminology, decision records)
 
@@ -42,31 +42,31 @@ VersityGW, Garage and SeaweedFS, plus others the spike finds. Examples worth che
 
 ## Criteria
 
-- [ ] For each candidate: licence, binary and memory footprint, and platforms (macOS arm64, glibc Linux x86_64 and aarch64, and Wolfi, ticket 13's base)
-- [ ] Whether a Python host can run it as a supervised child under `anyio.open_process`: start-up time, readiness check, configuration without a separate deployment, clean shutdown on a signal, and state it leaves behind
-- [ ] What it does for the contract:
+- [x] For each candidate: licence, binary and memory footprint, and platforms (macOS arm64, glibc Linux x86_64 and aarch64, and Wolfi, ticket 13's base)
+- [x] Whether a Python host can run it as a supervised child under `anyio.open_process`: start-up time, readiness check, configuration without a separate deployment, clean shutdown on a signal, and state it leaves behind
+- [x] What it does for the contract:
   - `PutObject` and multipart uploads, and whether multipart matters at the default 25 MiB;
   - conditional writes (`If-None-Match: *`) or another way to make a repeat by run id and file number store nothing;
   - checksums on upload;
   - durability: whether a successful write has been flushed to disk (fsync), so that "confirmed only after it is stored safely" holds after a crash.
-- [ ] Events or notifications that can start Python background processing (for example opening the DuckDB file), and how they are delivered
-- [ ] A Python client that works under anyio on both backends, without the banned modules in this repo's code. Options to weigh: boto3 through `anyio.to_thread`, obstore, and SigV4 over httpx2. aiobotocore is believed to be asyncio-only; verify it
-- [ ] Fit with ticket 40, comparing three shapes:
+- [x] Events or notifications that can start Python background processing (for example opening the DuckDB file), and how they are delivered
+- [x] A Python client that works under anyio on both backends, without the banned modules in this repo's code. Options to weigh: boto3 through `anyio.to_thread`, obstore, and SigV4 over httpx2. aiobotocore is believed to be asyncio-only; verify it
+- [x] Fit with ticket 40, comparing three shapes:
   - the receiver proxies the body into the store, and the contract is unchanged;
   - presigned URLs: the client asks the receiver, then writes to the store. This changes the contract (two requests, and the client follows no redirect);
   - the client writes to S3 directly. This changes the contract too.
 
   For each, say what "stored safely" means and when the 200 can be sent.
-- [ ] The prototype measures, for the top one or two: start-up time, idle and loaded memory, time to store and confirm a 25 MiB file within the 30-second attempt, a repeat storing nothing, and whether a write confirmed just before a hard kill survives it
+- [x] The prototype measures, for the top one or two: start-up time, idle and loaded memory, time to store and confirm a 25 MiB file within the 30-second attempt, a repeat storing nothing, and whether a write confirmed just before a hard kill survives it
 
 ## Deliverables
 
-- [ ] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
-- [ ] The research file compares the candidates on every criterion, and ranks them, with "do not use a store; write files to disk" as a baseline option
-- [ ] The Proposed decision record names the recommendation, and lists the questions only the maintainer can answer, including any contract change for transect
-- [ ] The research file lists the follow-up tickets the recommendation implies, without writing them
+- [x] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
+- [x] The research file compares the candidates on every criterion, and ranks them, with "do not use a store; write files to disk" as a baseline option
+- [x] The Proposed decision record names the recommendation, and lists the questions only the maintainer can answer, including any contract change for transect
+- [x] The research file lists the follow-up tickets the recommendation implies, without writing them
 
 ## Before hand-back
 
-- [ ] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
-- [ ] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer
+- [x] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
+- [x] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer
