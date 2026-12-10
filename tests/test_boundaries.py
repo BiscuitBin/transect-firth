@@ -982,52 +982,67 @@ async def test_boundaries_hook_ignores_untracked_src_drafts_and_catches_full_che
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("index_flag", ["--assume-unchanged", "--skip-worktree"])
 async def test_boundaries_hook_blocks_staged_index_violations_behind_index_flags(
     tmp_path: Path,
-    index_flag: str,
 ) -> None:
     """Violating index blobs hidden by `--assume-unchanged`/`--skip-worktree` fail commits."""
-    repo = await _init_commit_hook_repo(tmp_path / f"idx-{index_flag.lstrip('-')}")
+    repo = await _init_commit_hook_repo(tmp_path / "idx-flags-repo")
     git_bin = _require_bin("git")
     path_env = {"PATH": f"{Path(_just_bin()).parent}{os.pathsep}{_clean_env()['PATH']}"}
 
-    bad_mod = repo / "src" / "transect_firth" / "flagged_violation.py"
-    await anyio.Path(bad_mod).write_text(
-        "# Copyright 2026 Steven Cutting\n"
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        '"""Index blob importing entrypoint from core."""\n\n'
-        "from transect_firth.cli import build_parser\n\n"
-        "USED: object = build_parser\n",
-        encoding="utf-8",
-    )
-    add_res = await _run_proc(
-        [git_bin, "add", "src/transect_firth/flagged_violation.py"], cwd=repo
-    )
-    assert add_res.returncode == 0, add_res.stderr
-    flag_res = await _run_proc(
-        [git_bin, "update-index", index_flag, "src/transect_firth/flagged_violation.py"],
-        cwd=repo,
-    )
-    assert flag_res.returncode == 0, flag_res.stderr
+    for index_flag, unset_flag in (
+        ("--assume-unchanged", "--no-assume-unchanged"),
+        ("--skip-worktree", "--no-skip-worktree"),
+    ):
+        bad_mod = repo / "src" / "transect_firth" / "flagged_violation.py"
+        await anyio.Path(bad_mod).write_text(
+            "# Copyright 2026 Steven Cutting\n"
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            '"""Index blob importing entrypoint from core."""\n\n'
+            "from transect_firth.cli import build_parser\n\n"
+            "USED: object = build_parser\n",
+            encoding="utf-8",
+        )
+        add_res = await _run_proc(
+            [git_bin, "add", "src/transect_firth/flagged_violation.py"],
+            cwd=repo,
+        )
+        assert add_res.returncode == 0, add_res.stderr
+        flag_res = await _run_proc(
+            [git_bin, "update-index", index_flag, "src/transect_firth/flagged_violation.py"],
+            cwd=repo,
+        )
+        assert flag_res.returncode == 0, flag_res.stderr
 
-    # Overwrite working tree with clean code; index still holds the violating blob.
-    await anyio.Path(bad_mod).write_text(
-        "# Copyright 2026 Steven Cutting\n"
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        '"""Clean on disk only."""\n\n'
-        "OK: int = 1\n",
-        encoding="utf-8",
-    )
-    commit_res = await _run_proc(
-        [git_bin, "commit", "-m", "attempt flagged boundary bypass"],
-        cwd=repo,
-        extra_env=path_env,
-    )
-    output = commit_res.stdout + commit_res.stderr
-    assert commit_res.returncode != 0
-    assert re.search(r"tach module boundaries\.+Failed", output), output
-    assert "Layer 'core' ('transect_firth') is lower than layer 'entrypoint'" in output
+        # Overwrite working tree with clean code; index still holds the violating blob.
+        await anyio.Path(bad_mod).write_text(
+            "# Copyright 2026 Steven Cutting\n"
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            '"""Clean on disk only."""\n\n'
+            "OK: int = 1\n",
+            encoding="utf-8",
+        )
+        commit_res = await _run_proc(
+            [git_bin, "commit", "-m", f"attempt flagged bypass ({index_flag})"],
+            cwd=repo,
+            extra_env=path_env,
+        )
+        output = commit_res.stdout + commit_res.stderr
+        assert commit_res.returncode != 0
+        assert re.search(r"tach module boundaries\.+Failed", output), output
+        assert "Layer 'core' ('transect_firth') is lower than layer 'entrypoint'" in output
+
+        unflag_res = await _run_proc(
+            [git_bin, "update-index", unset_flag, "src/transect_firth/flagged_violation.py"],
+            cwd=repo,
+        )
+        assert unflag_res.returncode == 0, unflag_res.stderr
+        rm_res = await _run_proc(
+            [git_bin, "rm", "-f", "--cached", "src/transect_firth/flagged_violation.py"],
+            cwd=repo,
+        )
+        assert rm_res.returncode == 0, rm_res.stderr
+        await anyio.Path(bad_mod).unlink()
 
 
 @pytest.mark.anyio
@@ -1073,10 +1088,10 @@ async def test_boundaries_staged_scope_respects_git_index_file(tmp_path: Path) -
 
 
 @pytest.mark.anyio
-async def test_boundaries_hook_blocks_stray_config_and_requirements_commits(
+async def test_boundaries_hook_blocks_stray_config_requirements_and_pyi_commits(
     tmp_path: Path,
 ) -> None:
-    """Committing stray `tach.yml` or `requirements.txt` triggers and fails `boundaries`."""
+    """Committing stray `tach.yml`, `requirements.txt`, or `src/*.pyi` fails `boundaries`."""
     repo = await _init_commit_hook_repo(tmp_path / "stray-hook-repo")
     git_bin = _require_bin("git")
     path_env = {"PATH": f"{Path(_just_bin()).parent}{os.pathsep}{_clean_env()['PATH']}"}
@@ -1084,6 +1099,16 @@ async def test_boundaries_hook_blocks_stray_config_and_requirements_commits(
     for stray_rel, content in (
         ("tach.yml", "modules: []\n"),
         ("requirements.txt", "requests>=2.0\n"),
+        (
+            "src/transect_firth/stub_bypass.pyi",
+            (
+                "# Copyright 2026 Steven Cutting\n"
+                "# SPDX-License-Identifier: Apache-2.0\n"
+                "import anyio\n\n"
+                "from transect_firth.cli import build_parser\n\n"
+                '__all__ = ["anyio", "build_parser"]\n'
+            ),
+        ),
     ):
         await _assert_commit_boundaries_hook(
             repo,
@@ -1204,28 +1229,6 @@ async def test_pyi_stub_under_src_fails_boundary_cli_then_passes_when_removed(
         cwd=REPO_ROOT,
     )
     assert clean_proc.returncode == 0, clean_proc.stdout + clean_proc.stderr
-
-
-@pytest.mark.anyio
-async def test_boundaries_hook_blocks_pyi_stub_commit_under_src(tmp_path: Path) -> None:
-    """Staging a `.pyi` stub under `src/` triggers and fails the `boundaries` commit hook."""
-    repo = await _init_commit_hook_repo(tmp_path / "pyi-hook-repo")
-    path_env = {"PATH": f"{Path(_just_bin()).parent}{os.pathsep}{_clean_env()['PATH']}"}
-
-    await _assert_commit_boundaries_hook(
-        repo,
-        "src/transect_firth/stub_bypass.pyi",
-        "# Copyright 2026 Steven Cutting\n"
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        "import anyio\n\n"
-        "from transect_firth.cli import build_parser\n\n"
-        '__all__ = ["anyio", "build_parser"]\n',
-        "attempt pyi stub bypass",
-        path_env,
-        expect_ok=False,
-        status_pattern=r"tach module boundaries\.+Failed",
-        detail_substring="stub_bypass.pyi",
-    )
 
 
 @pytest.mark.parametrize(

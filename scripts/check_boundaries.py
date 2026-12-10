@@ -16,7 +16,6 @@ import tempfile
 import tokenize
 import tomllib
 import unicodedata
-from itertools import starmap
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -679,15 +678,16 @@ def _run_control_in_throwaway(
         return verify(tmp)
 
 
-def _matches_core_to_entrypoint_violation(
+def _matches_core_layer_violation(
     file_path: str,
     variant: str,
     payload: object,
+    expected_dependency: str,
 ) -> bool:
     """Return whether a JSON error entry is a core -> entrypoint `LayerViolation` on `__init__.py`.
 
     Returns:
-        `True` if the entry matches the expected layer violation.
+        `True` if the entry matches the expected layer violation and dependency path.
     """
     if (
         not file_path.endswith("src/transect_firth/__init__.py")
@@ -696,6 +696,7 @@ def _matches_core_to_entrypoint_violation(
     ):
         return False
     expected = {
+        "dependency": expected_dependency,
         "usage_module": "transect_firth",
         "usage_layer": "core",
         "definition_module": "transect_firth.cli",
@@ -704,111 +705,109 @@ def _matches_core_to_entrypoint_violation(
     return all(payload.get(key) == value for key, value in expected.items())
 
 
-def _verify_layer_violation_control(
-    tach_bin: str,
-    tmp: Path,
-    label: str,
+def _verify_batched_tach_check_errors(
+    code_errors: list[tuple[str, str, object]],
+    combined: str,
 ) -> list[str]:
-    """Assert `tach check --output json` exits 1 with a core -> entrypoint `LayerViolation`.
+    """Assert every required internal tach control fired in the batched JSON output.
 
     Returns:
-        List of failure messages; empty if the expected `LayerViolation` fired.
+        List of missing-control failure messages; empty when all six controls fired.
     """
-    rc, entries, combined = _run_tach_check_json(tach_bin, tmp)
-    if rc != 1:
-        return [f"boundaries: {label} expected tach check exit 1, got {rc}: {combined}"]
-    if any(starmap(_matches_core_to_entrypoint_violation, _extract_code_errors(entries))):
-        return []
-    return [
-        f"boundaries: {label} did not report LayerViolation from core to entrypoint: {combined}",
-    ]
-
-
-def _control_core_imports_entrypoint(tach_bin: str, repo_root: Path) -> list[str]:
-    """Prove `transect_firth/__init__.py` importing `transect_firth.cli` fails `tach check`.
-
-    Returns:
-        List of failure messages; empty when the positive control fires.
-    """
-
-    def mutate(tmp: Path) -> str | None:
-        init_file = tmp / "src" / "transect_firth" / "__init__.py"
-        if not init_file.is_file():
-            return "boundaries: missing src/transect_firth/__init__.py for LayerViolation control"
-        _append_source(init_file, "import transect_firth.cli\n")
-        return None
-
-    return _run_control_in_throwaway(
-        repo_root,
-        mutate,
-        lambda tmp: _verify_layer_violation_control(tach_bin, tmp, "core->entrypoint control"),
+    errors: list[str] = []
+    if not any(
+        _matches_core_layer_violation(fp, var, pay, "transect_firth.cli.build_parser")
+        for fp, var, pay in code_errors
+    ):
+        errors.append(
+            "boundaries: core->entrypoint control did not report LayerViolation "
+            f"from core to entrypoint: {combined}",
+        )
+    if not any(
+        _matches_core_layer_violation(fp, var, pay, "transect_firth.cli.main")
+        for fp, var, pay in code_errors
+    ):
+        errors.append(
+            "boundaries: TYPE_CHECKING core->entrypoint control did not report LayerViolation "
+            f"from core to entrypoint: {combined}",
+        )
+    if not any(
+        fp.endswith("src/transect_firth/__main__.py")
+        and var == "UndeclaredDependency"
+        and isinstance(pay, dict)
+        and pay.get("usage_module") == "transect_firth.__main__"
+        and pay.get("definition_module") == "transect_firth"
+        for fp, var, pay in code_errors
+    ):
+        errors.append(
+            "boundaries: __main__ isolation control did not report UndeclaredDependency "
+            f"from transect_firth.__main__ to transect_firth: {combined}",
+        )
+    expected_private = f"transect_firth.{PRIVATE_SYMBOL_PROBE}"
+    if not any(
+        fp.endswith("src/transect_firth/cli.py")
+        and var == "PrivateDependency"
+        and isinstance(pay, dict)
+        and pay.get("dependency") == expected_private
+        for fp, var, pay in code_errors
+    ):
+        errors.append(
+            "boundaries: PrivateDependency control did not reject unexposed "
+            f"{expected_private}: {combined}",
+        )
+    errors.extend(
+        f"boundaries: {variant_name} control did not report {variant_name}: {combined}"
+        for variant_name in ("MissingIgnoreDirectiveReason", "UnusedIgnoreDirective")
+        if not any(
+            fp.endswith("src/transect_firth/__init__.py") and var == variant_name
+            for fp, var, _pay in code_errors
+        )
     )
+    return errors
 
 
-def _control_type_checking_import(tach_bin: str, repo_root: Path) -> list[str]:
-    """Prove `if TYPE_CHECKING:` core -> entrypoint import still fails `tach check`.
+def _control_internal_tach_rules(tach_bin: str, repo_root: Path) -> list[str]:
+    """Prove all six internal `tach check` rules fire in one throwaway copy.
+
+    Verifies core -> entrypoint `LayerViolation`, `TYPE_CHECKING` `LayerViolation`,
+    `__main__` `UndeclaredDependency`, `[[interfaces]]` `PrivateDependency`,
+    `MissingIgnoreDirectiveReason`, and `UnusedIgnoreDirective` in a single `tach check` run.
 
     Returns:
-        List of failure messages; empty when the positive control fires.
+        List of failure messages; empty when all six controls fire as expected.
     """
 
     def mutate(tmp: Path) -> str | None:
         init_file = tmp / "src" / "transect_firth" / "__init__.py"
-        if not init_file.is_file():
-            return "boundaries: missing src/transect_firth/__init__.py for TYPE_CHECKING control"
+        cli_file = tmp / "src" / "transect_firth" / "cli.py"
+        main_file = tmp / "src" / "transect_firth" / "__main__.py"
+        if not (init_file.is_file() and cli_file.is_file() and main_file.is_file()):
+            return "boundaries: missing package files for internal tach positive controls"
         _append_source(
             init_file,
-            "from typing import TYPE_CHECKING\n\n"
+            f"{PRIVATE_SYMBOL_PROBE}: int = 0\n"
+            "from typing import TYPE_CHECKING\n"
+            "from transect_firth.cli import build_parser as _tach_core_probe\n"
             "if TYPE_CHECKING:\n"
-            "    import transect_firth.cli\n",
+            "    from transect_firth.cli import main as _tach_tc_probe\n"
+            "# tach-ignore transect_firth.cli\n"
+            "import transect_firth.cli\n"
+            "# tach-ignore(unused positive control) transect_firth.cli\n"
+            "from transect_firth import __version__ as _tach_unused_probe\n",
         )
-        return None
-
-    return _run_control_in_throwaway(
-        repo_root,
-        mutate,
-        lambda tmp: _verify_layer_violation_control(
-            tach_bin,
-            tmp,
-            "TYPE_CHECKING core->entrypoint control",
-        ),
-    )
-
-
-def _control_main_direct_core_import(tach_bin: str, repo_root: Path) -> list[str]:
-    """Prove `transect_firth/__main__.py` importing `transect_firth` directly fails `tach check`.
-
-    Returns:
-        List of failure messages; empty when the positive control fires.
-    """
-
-    def mutate(tmp: Path) -> str | None:
-        main_file = tmp / "src" / "transect_firth" / "__main__.py"
-        if not main_file.is_file():
-            return "boundaries: missing src/transect_firth/__main__.py for __main__ control"
-        _append_source(main_file, "from transect_firth import __version__\n")
+        _append_source(cli_file, f"from transect_firth import {PRIVATE_SYMBOL_PROBE}\n")
+        _append_source(main_file, "from transect_firth import __version__ as _tach_main_probe\n")
         return None
 
     def verify(tmp: Path) -> list[str]:
         rc, entries, combined = _run_tach_check_json(tach_bin, tmp)
         if rc != 1:
-            msg = f"boundaries: __main__ isolation control expected exit 1, got {rc}: {combined}"
-            return [msg]
-        matched = any(
-            file_path.endswith("src/transect_firth/__main__.py")
-            and variant == "UndeclaredDependency"
-            and isinstance(payload, dict)
-            and payload.get("usage_module") == "transect_firth.__main__"
-            and payload.get("definition_module") == "transect_firth"
-            for file_path, variant, payload in _extract_code_errors(entries)
-        )
-        if not matched:
             msg = (
-                "boundaries: __main__ isolation control did not report UndeclaredDependency "
-                f"from transect_firth.__main__ to transect_firth: {combined}"
+                "boundaries: core->entrypoint control expected tach check exit 1, "
+                f"got {rc}: {combined}"
             )
             return [msg]
-        return []
+        return _verify_batched_tach_check_errors(_extract_code_errors(entries), combined)
 
     return _run_control_in_throwaway(repo_root, mutate, verify)
 
@@ -864,91 +863,6 @@ def _control_undeclared_external_and_src_coverage(tach_bin: str, repo_root: Path
                     f"(possible over-broad exclude in tach.toml): {combined}",
                 )
         return errors
-
-    return _run_control_in_throwaway(repo_root, mutate, verify)
-
-
-def _control_ignore_directive_variant(
-    tach_bin: str,
-    repo_root: Path,
-    snippet: str,
-    expected_variant: str,
-) -> list[str]:
-    """Prove an invalid `# tach-ignore` directive reports `expected_variant` in `tach check`.
-
-    Returns:
-        List of failure messages; empty when the positive control fires.
-    """
-
-    def mutate(tmp: Path) -> str | None:
-        init_file = tmp / "src" / "transect_firth" / "__init__.py"
-        if not init_file.is_file():
-            return f"boundaries: missing src/transect_firth/__init__.py for {expected_variant}"
-        _append_source(init_file, snippet)
-        return None
-
-    def verify(tmp: Path) -> list[str]:
-        rc, entries, combined = _run_tach_check_json(tach_bin, tmp)
-        if rc != 1:
-            msg = (
-                f"boundaries: {expected_variant} control expected tach check exit 1, "
-                f"got {rc}: {combined}"
-            )
-            return [msg]
-        matched = any(
-            file_path.endswith("src/transect_firth/__init__.py") and variant == expected_variant
-            for file_path, variant, _payload in _extract_code_errors(entries)
-        )
-        if not matched:
-            msg = (
-                f"boundaries: {expected_variant} control did not report "
-                f"{expected_variant}: {combined}"
-            )
-            return [msg]
-        return []
-
-    return _run_control_in_throwaway(repo_root, mutate, verify)
-
-
-def _control_interface_enforcement(tach_bin: str, repo_root: Path) -> list[str]:
-    """Prove `cli.py` importing an unexposed core symbol fails `tach check` (`PrivateDependency`).
-
-    Returns:
-        List of failure messages; empty when the positive control fires.
-    """
-
-    def mutate(tmp: Path) -> str | None:
-        init_file = tmp / "src" / "transect_firth" / "__init__.py"
-        cli_file = tmp / "src" / "transect_firth" / "cli.py"
-        if not init_file.is_file() or not cli_file.is_file():
-            return "boundaries: missing package files for PrivateDependency interface control"
-        _append_source(init_file, f"{PRIVATE_SYMBOL_PROBE}: int = 0\n")
-        _append_source(cli_file, f"from transect_firth import {PRIVATE_SYMBOL_PROBE}\n")
-        return None
-
-    def verify(tmp: Path) -> list[str]:
-        rc, entries, combined = _run_tach_check_json(tach_bin, tmp)
-        if rc != 1:
-            msg = (
-                f"boundaries: PrivateDependency control expected tach check exit 1, "
-                f"got {rc}: {combined}"
-            )
-            return [msg]
-        expected_dep = f"transect_firth.{PRIVATE_SYMBOL_PROBE}"
-        matched = any(
-            file_path.endswith("src/transect_firth/cli.py")
-            and variant == "PrivateDependency"
-            and isinstance(payload, dict)
-            and payload.get("dependency") == expected_dep
-            for file_path, variant, payload in _extract_code_errors(entries)
-        )
-        if not matched:
-            msg = (
-                f"boundaries: PrivateDependency control did not reject unexposed "
-                f"{expected_dep}: {combined}"
-            )
-            return [msg]
-        return []
 
     return _run_control_in_throwaway(repo_root, mutate, verify)
 
@@ -1352,24 +1266,8 @@ def check_boundary_positive_controls(tach_bin: str, repo_root: Path) -> list[str
     """
     resolved_root = repo_root.resolve()
     return [
-        *_control_core_imports_entrypoint(tach_bin, resolved_root),
+        *_control_internal_tach_rules(tach_bin, resolved_root),
         *_control_undeclared_external_and_src_coverage(tach_bin, resolved_root),
-        *_control_type_checking_import(tach_bin, resolved_root),
-        *_control_main_direct_core_import(tach_bin, resolved_root),
-        *_control_ignore_directive_variant(
-            tach_bin,
-            resolved_root,
-            "# tach-ignore transect_firth.cli\nimport transect_firth.cli\n",
-            "MissingIgnoreDirectiveReason",
-        ),
-        *_control_ignore_directive_variant(
-            tach_bin,
-            resolved_root,
-            "# tach-ignore(unused positive control) transect_firth.cli\n"
-            "from transect_firth import __version__\n",
-            "UnusedIgnoreDirective",
-        ),
-        *_control_interface_enforcement(tach_bin, resolved_root),
         *_control_pyi_stub_rejected(resolved_root),
         *_control_dynamic_module_loading_rejected(resolved_root),
         *_control_whitespace_tach_ignore_rejected(resolved_root),
