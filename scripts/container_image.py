@@ -67,6 +67,7 @@ FORBIDDEN_IMAGE_MODULES: tuple[str, ...] = (
     "ruamel",
     "ruff",
     "setuptools",
+    "tach",
     "trio",
     "wheel",
 )
