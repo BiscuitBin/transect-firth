@@ -28,3 +28,7 @@
 - [x] Rebase onto the current `main`. Resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, `scripts/ruff.toml`, `tach.toml`, the hook configs, the check sequence) by keeping every gate already on `main`, then re-run `just check`
 - [x] Request two adversarial reviews of the branch against `main`: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Fix or rebut each finding, and list each with its verdict and its reviewer. Ask the reviewers for any path by which a dry run or a mistaken tag could publish, and what the workflow's permissions allow beyond what it needs
 - [x] The hand-back shows each guard failing on a deliberate mismatch (a tag that doesn't match the version, a changelog without the section), then passing
+
+## Dry run on main (2026-12-09)
+
+After PR #12 merged, the maintainer's orchestrator dispatched `gh workflow run release.yml --ref main -f publish=false`. [Run 48465682334](https://github.com/BiscuitBin/transect-firth/actions/runs/48465682334) completed green: `verify`, `check`, `build-and-smoke` and `guards` succeeded, and `publish` was skipped. Afterwards the repository had no workflow artifacts from the run, no environments, no releases and no GHCR package.
