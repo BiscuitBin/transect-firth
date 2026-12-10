@@ -96,6 +96,7 @@ DEV_ONLY_MODULES: tuple[str, ...] = (
     "pytest",
     "ruamel",
     "ruff",
+    "tach",
     "trio",
 )
 STRIPPED_ENV_VARS: frozenset[str] = frozenset(

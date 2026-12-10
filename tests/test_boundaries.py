@@ -1513,3 +1513,6 @@ def test_decision_record_0011_and_main_gates_align() -> None:
     assert (REPO_ROOT / ".github" / "workflows" / "audit.yml").is_file()
     assert (REPO_ROOT / "docs" / "specs" / "spec-gate.toml").is_file()
     assert (REPO_ROOT / "scripts" / "spec_gate.py").is_file()
+    assert (REPO_ROOT / ".coveragerc").is_file()
+    wheel_smoke_text = (REPO_ROOT / "scripts" / "wheel_smoke.py").read_text(encoding="utf-8")
+    assert '"tach"' in wheel_smoke_text
