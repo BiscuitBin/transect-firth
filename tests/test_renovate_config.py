@@ -696,8 +696,62 @@ def _check_rust_just_manager(managers: list[dict[str, object]], repo_root: Path)
     return errors
 
 
+def _check_dockerfile_tag_comment_manager(
+    managers: list[dict[str, object]],
+    repo_root: Path,
+) -> list[str]:
+    """Verify `dockerfile-tag-comment` tracks `Dockerfile`'s `# ghcr.io/astral-sh/uv tag:` line.
+
+    Returns:
+        Validation error messages if `dockerfile-tag-comment` tracking is missing or misconfigured.
+    """
+    dockerfile_text = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    expected_uv = (
+        tomllib.loads(pyproject_text)["tool"]["uv"]["required-version"].removeprefix("==").strip()
+    )
+    tag_mgrs = [mgr for mgr in managers if mgr.get("depTypeTemplate") == "dockerfile-tag-comment"]
+    if len(tag_mgrs) != 1:
+        return [f"expected exactly 1 dockerfile-tag-comment customManager, found {len(tag_mgrs)}"]
+
+    mgr = tag_mgrs[0]
+    errors: list[str] = []
+    if mgr.get("depNameTemplate") != "ghcr.io/astral-sh/uv":
+        errors.append("dockerfile-tag-comment depNameTemplate must be 'ghcr.io/astral-sh/uv'")
+    if mgr.get("datasourceTemplate") != "docker":
+        errors.append("dockerfile-tag-comment datasourceTemplate must be 'docker'")
+    if mgr.get("versioningTemplate") != "semver":
+        errors.append("dockerfile-tag-comment versioningTemplate must be 'semver'")
+
+    extract_raw = mgr.get("extractVersionTemplate")
+    if not isinstance(extract_raw, str):
+        errors.append("dockerfile-tag-comment must set extractVersionTemplate")
+    else:
+        extract_pat = re.compile(_re2_to_python_regex(extract_raw))
+        ok = extract_pat.search(expected_uv)
+        if ok is None or ok.group("version") != expected_uv:
+            errors.append(
+                f"dockerfile-tag-comment extractVersionTemplate must accept {expected_uv!r}",
+            )
+        errors.extend(
+            f"dockerfile-tag-comment extractVersionTemplate must ignore {rejected!r}"
+            for rejected in (f"{expected_uv}-alpine", f"{expected_uv}-debian-slim", "latest")
+            if extract_pat.search(rejected) is not None
+        )
+
+    matches = _match_manager_against_file(mgr, "Dockerfile", dockerfile_text)
+    if len(matches) != 1 or matches[0].groupdict().get("currentValue") != expected_uv:
+        errors.append(
+            f"dockerfile-tag-comment did not match exact uv tag {expected_uv!r} in Dockerfile",
+        )
+    decoy = "# cgr.dev/chainguard/wolfi-base tag: latest\n"
+    if _match_manager_against_file(mgr, "Dockerfile", decoy):
+        errors.append("dockerfile-tag-comment must not match non-uv tag comments")
+    return errors
+
+
 def _check_custom_managers(data: dict[str, object], repo_root: Path) -> list[str]:
-    """Verify all custom regex managers for `uv`, prek hooks, `lychee`, `taplo`, and `rust-just`.
+    """Verify all custom regex managers for tool pins, prek hooks, and Dockerfile comments.
 
     Returns:
         Validation error messages across all custom regex managers.
@@ -715,6 +769,7 @@ def _check_custom_managers(data: dict[str, object], repo_root: Path) -> list[str
     errors.extend(_check_lychee_version_manager(managers, repo_root))
     errors.extend(_check_taplo_version_manager(managers, repo_root))
     errors.extend(_check_rust_just_manager(managers, repo_root))
+    errors.extend(_check_dockerfile_tag_comment_manager(managers, repo_root))
     return errors
 
 
@@ -855,7 +910,13 @@ def _custom_manager_mutations(healthy: dict[str, object]) -> list[tuple[str, dic
         List of `(label, mutated_config)` pairs.
     """
     mutations: list[tuple[str, dict[str, object]]] = []
-    for drop_dep_type in ("uv-required-version", "prek-hook", "lychee-version", "taplo-version"):
+    for drop_dep_type in (
+        "uv-required-version",
+        "prek-hook",
+        "lychee-version",
+        "taplo-version",
+        "dockerfile-tag-comment",
+    ):
         cloned = copy.deepcopy(healthy)
         cloned["customManagers"] = [
             mgr

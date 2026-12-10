@@ -70,18 +70,33 @@ FORBIDDEN_IMAGE_MODULES: tuple[str, ...] = (
     "trio",
     "wheel",
 )
+EXPECTED_ENTRYPOINT: tuple[str, ...] = ("/opt/venv/bin/transect-firth",)
 FORBIDDEN_IMAGE_PATHS: tuple[str, ...] = (
     "/usr/local/bin/uv",
     "/opt/venv/bin/pip",
     "/opt/venv/bin/pip3",
     "/opt/venv/bin/activate",
+    "/opt/venv/bin/activate_this.py",
+    "/opt/venv/bin/deactivate.bat",
+    "/opt/venv/bin/pydoc.bat",
+    "/opt/venv/.gitignore",
+    "/opt/venv/.lock",
+    "/opt/venv/CACHEDIR.TAG",
     "/usr/share/python-wheels",
     "/usr/lib/python3.15/ensurepip",
+    "/usr/lib/python3.15/turtledemo",
+    "/usr/bin/pydoc3.15",
     "/build",
     "/src",
     "/tests",
     "/.scratch",
 )
+FORBIDDEN_VENV_FILENAMES: tuple[str, ...] = (
+    "direct_url.json",
+    "uv_cache.json",
+    "REQUESTED",
+)
+FORBIDDEN_PATH_TOOLS: tuple[str, ...] = ("uv", "pip", "pip3")
 
 
 class _ImageError(Exception):
@@ -436,6 +451,8 @@ def _assemble_buildx_cmd(
         cmd.extend(["--iidfile", str(args.iidfile)])
     if args.oci_layout is not None:
         args.oci_layout.parent.mkdir(parents=True, exist_ok=True)
+        for tag in args.tag or []:
+            cmd.extend(["--tag", tag])
         cmd.extend(["--output", f"type=oci,dest={args.oci_layout}"])
     else:
         for tag in tags:
@@ -544,8 +561,11 @@ def _validate_image_platform(
     image: str,
     inspected: dict[str, object],
     expected_platform: str | None,
-) -> None:
-    """Validate inspected image `Os` and `Architecture` against supported/requested platforms.
+) -> str:
+    """Validate inspected image `Os` and `Architecture` and return the OCI platform string.
+
+    Returns:
+        Validated OCI platform string (`linux/amd64` or `linux/arm64`).
 
     Raises:
         _ImageError: If OS is not Linux or architecture does not match.
@@ -563,16 +583,18 @@ def _validate_image_platform(
                 f"expected {expected_arch!r} for {expected_platform}"
             )
             raise _ImageError(msg)
-    elif arch not in set(SUPPORTED_PLATFORMS.values()):
+        return expected_platform
+    if not isinstance(arch, str) or arch not in set(SUPPORTED_PLATFORMS.values()):
         msg = f"unexpected image architecture {arch!r}"
         raise _ImageError(msg)
+    return f"linux/{arch}"
 
 
 def _validate_image_config(image: str, inspected: dict[str, object]) -> None:
-    """Validate non-root `Config.User` and `transect-firth` `Config.Entrypoint`.
+    """Validate non-root `Config.User`, exact `Config.Entrypoint`, and empty `Config.Cmd`.
 
     Raises:
-        _ImageError: If `Config`, `User`, or `Entrypoint` violates policy.
+        _ImageError: If `Config`, `User`, `Entrypoint`, or `Cmd` violates policy.
     """
     config = inspected.get("Config")
     if not isinstance(config, dict):
@@ -585,43 +607,52 @@ def _validate_image_config(image: str, inspected: dict[str, object]) -> None:
         raise _ImageError(msg)
 
     entrypoint = config.get("Entrypoint")
-    if (
-        not isinstance(entrypoint, list)
-        or not entrypoint
-        or not all(isinstance(part, str) for part in entrypoint)
-        or Path(entrypoint[0]).name != "transect-firth"
-    ):
+    if entrypoint != list(EXPECTED_ENTRYPOINT):
         msg = (
-            f"image {image} entrypoint must invoke transect-firth, "
+            f"image {image} entrypoint must be {list(EXPECTED_ENTRYPOINT)!r}, "
             f"got Config.Entrypoint={entrypoint!r}"
         )
         raise _ImageError(msg)
 
+    cmd = config.get("Cmd")
+    if cmd not in (None, []):
+        msg = f"image {image} must not define a default Cmd, got Config.Cmd={cmd!r}"
+        raise _ImageError(msg)
+
 
 def _build_runtime_probe_script(expected_version: str, completion_marker: str) -> str:
-    """Build the in-container Python probe checking UID/GID, Python version, and hygiene.
+    """Build the in-container Python probe checking UID/GID, Python flags, and hygiene.
 
     Returns:
         Inline Python probe script string executed inside the container.
     """
     return (
-        "import importlib.util, os, sys; "
+        "import importlib.util, os, shutil, sys; "
         "from pathlib import Path; "
         "import transect_firth; "
         "assert os.getuid() != 0 and os.geteuid() != 0, f'running as root uid={os.getuid()}'; "
         "assert os.getgid() != 0 and os.getegid() != 0, f'running as root gid={os.getgid()}'; "
         f"assert sys.version_info[:2] == {EXPECTED_IMAGE_PYTHON!r}, "
         "f'unexpected Python {sys.version_info[:2]}'; "
+        "assert sys.flags.dont_write_bytecode == 1, 'PYTHONDONTWRITEBYTECODE not active'; "
+        "assert sys.flags.no_user_site == 1, 'PYTHONNOUSERSITE not active'; "
+        "assert sys.flags.safe_path is True, 'PYTHONSAFEPATH not active'; "
+        "assert os.environ.get('PYTHONUNBUFFERED') == '1', 'PYTHONUNBUFFERED not set to 1'; "
         f"assert transect_firth.__version__ == {expected_version!r}, "
         "f'unexpected __version__={transect_firth.__version__!r}'; "
         "pkg_file = Path(transect_firth.__file__).resolve(); "
         "assert pkg_file.is_relative_to(Path('/opt/venv')), "
         "f'unexpected package path {pkg_file}'; "
+        f"leaked_tools = [t for t in {FORBIDDEN_PATH_TOOLS!r} if shutil.which(t) is not None]; "
+        "assert not leaked_tools, f'forbidden tools on PATH: {leaked_tools}'; "
         f"leaked = [m for m in {FORBIDDEN_IMAGE_MODULES!r} "
         "if importlib.util.find_spec(m) is not None]; "
         "assert not leaked, f'forbidden modules present in image: {leaked}'; "
         f"present = [p for p in {FORBIDDEN_IMAGE_PATHS!r} if Path(p).exists()]; "
         "assert not present, f'forbidden paths present in image: {present}'; "
+        f"leaked_venv = [str(p) for p in Path('/opt/venv').rglob('*') "
+        f"if p.name in {FORBIDDEN_VENV_FILENAMES!r} or p.name.startswith('activate')]; "
+        "assert not leaked_venv, f'forbidden venv artifacts in image: {leaked_venv}'; "
         f"print({completion_marker!r})"
     )
 
@@ -680,11 +711,80 @@ def _check_version_output(
     return expected_output
 
 
+def _check_help_output(
+    base_run: list[str],
+    image: str,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+) -> None:
+    """Run `<image> --help` offline/read-only and verify usage output.
+
+    Raises:
+        _ImageError: If execution fails, writes stderr, or omits expected CLI usage text.
+    """
+    help_proc = _run_capture([*base_run, image, "--help"], cwd=cwd, env=env)
+    if help_proc.returncode != 0:
+        raise _ImageError(_format_failure(f"docker run {image} --help", help_proc))
+    if help_proc.stderr.strip():
+        msg = f"unexpected stderr from {image} --help: {help_proc.stderr.strip()!r}"
+        raise _ImageError(msg)
+    if "transect-firth" not in help_proc.stdout or "--version" not in help_proc.stdout:
+        msg = f"unexpected stdout from {image} --help: {help_proc.stdout.strip()!r}"
+        raise _ImageError(msg)
+
+
+def _check_module_version_output(
+    base_run: list[str],
+    image: str,
+    expected_version: str,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+) -> None:
+    """Run `python -m transect_firth --version` in the container and verify exact version output.
+
+    Raises:
+        _ImageError: If execution fails, writes stderr, or prints a mismatched version.
+    """
+    proc = _run_capture(
+        [
+            *base_run,
+            "--entrypoint",
+            "/opt/venv/bin/python",
+            image,
+            "-m",
+            "transect_firth",
+            "--version",
+        ],
+        cwd=cwd,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise _ImageError(
+            _format_failure(f"docker run {image} python -m transect_firth --version", proc),
+        )
+    if proc.stderr.strip():
+        msg = (
+            f"unexpected stderr from {image} python -m transect_firth --version: "
+            f"{proc.stderr.strip()!r}"
+        )
+        raise _ImageError(msg)
+    expected_output = f"transect-firth {expected_version}"
+    actual_output = proc.stdout.strip()
+    if actual_output != expected_output:
+        msg = (
+            f"python -m transect_firth version mismatch from {image}: "
+            f"expected {expected_output!r}, got {actual_output!r}"
+        )
+        raise _ImageError(msg)
+
+
 def _smoke_image(args: argparse.Namespace) -> None:
     """Smoke-test a built container image for metadata, version, non-root execution, and hygiene.
 
     Raises:
-        _ImageError: If any inspect, `--version`, or runtime probe check fails.
+        _ImageError: If any inspect, CLI, or runtime probe check fails.
     """
     repo_root = Path(__file__).resolve().parent.parent
     expected_platform = _parse_single_platform(args.platform)
@@ -693,14 +793,28 @@ def _smoke_image(args: argparse.Namespace) -> None:
     env = _clean_env()
 
     inspected = _load_image_inspect(docker_bin, args.image, cwd=repo_root, env=env)
-    _validate_image_platform(args.image, inspected, expected_platform)
+    resolved_platform = _validate_image_platform(args.image, inspected, expected_platform)
     _validate_image_config(args.image, inspected)
 
-    base_run = [docker_bin, "run", "--rm", "--network=none", "--read-only"]
-    if expected_platform is not None:
-        base_run.extend(["--platform", expected_platform])
+    base_run = [
+        docker_bin,
+        "run",
+        "--rm",
+        "--network=none",
+        "--read-only",
+        "--platform",
+        resolved_platform,
+    ]
 
     expected_output = _check_version_output(
+        base_run,
+        args.image,
+        expected_version,
+        cwd=repo_root,
+        env=env,
+    )
+    _check_help_output(base_run, args.image, cwd=repo_root, env=env)
+    _check_module_version_output(
         base_run,
         args.image,
         expected_version,
@@ -721,9 +835,8 @@ def _smoke_image(args: argparse.Namespace) -> None:
         msg = f"runtime hygiene probe on {args.image} exited without completion marker"
         raise _ImageError(msg)
 
-    plat_note = f" ({expected_platform})" if expected_platform is not None else ""
     sys.stdout.write(
-        f"container_image smoke: {args.image}{plat_note} verified {expected_output} "
+        f"container_image smoke: {args.image} ({resolved_platform}) verified {expected_output} "
         f"(non-root, Python {EXPECTED_IMAGE_PYTHON[0]}.{EXPECTED_IMAGE_PYTHON[1]}, read-only)\n"
     )
 

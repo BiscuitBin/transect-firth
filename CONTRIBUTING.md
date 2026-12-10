@@ -81,7 +81,7 @@ just image
 just image-smoke
 ```
 
-`just image` defaults to the host Linux architecture (`linux/amd64` or `linux/arm64`) and accepts `--platform linux/amd64`, `--platform linux/arm64`, or `--platform linux/amd64,linux/arm64` (plus `--wheel`, `--dist-dir`, `--tag`, and `--oci-layout`). CI builds and smokes both `linux/amd64` and `linux/arm64` natively as part of the required `check` gate without pushing. See [decision 0012](docs/decisions/0012-container-image.md).
+`just image` defaults to the host Linux architecture (`linux/amd64` or `linux/arm64`) and accepts `--platform linux/amd64`, `--platform linux/arm64`, or `--platform linux/amd64,linux/arm64` (plus `--wheel`, `--dist-dir`, `--tag`, and `--oci-layout`). Multi-platform builds (`--platform linux/amd64,linux/arm64`) can export a single multi-arch OCI archive via `--oci-layout PATH` (loading a multi-platform index directly via `--load` requires a containerd-enabled Docker daemon). CI builds and smokes both `linux/amd64` and `linux/arm64` natively as part of the required `check` gate without pushing. See [decision 0012](docs/decisions/0012-container-image.md).
 
 ## Secondary worktrees
 

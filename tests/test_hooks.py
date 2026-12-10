@@ -487,6 +487,7 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     assert text.index("id: staged-secret-scan") < text.index("id: boundaries")
     assert text.index("id: staged-secret-scan") < text.index("id: spec-gate")
     assert text.index("id: staged-secret-scan") < text.index("id: typos")
+    assert text.index("id: staged-secret-scan") < text.index("id: hadolint")
     assert text.index("id: verify-lychee") < text.index("id: lychee")
 
     # HOOK_COMMAND clears env overrides and scopes commit hooks to staged inputs.
@@ -508,6 +509,7 @@ def test_check_config_ordering_fail_fast_and_text_configs() -> None:
     just_text = (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
     assert "scripts/check_toml.py" in just_text
     assert "scripts/check_toml.py --format" in just_text
+    assert "scripts/install_hooks.py --verify-hadolint" in just_text
     assert "prek run --config .pre-commit-config.yaml --all-files" in just_text
 
     # markdownlint omits globs; lychee disables caching.
@@ -2488,6 +2490,18 @@ async def test_hadolint_check_fails_closed_strips_env_and_catches_violation(
     assert missing.returncode == 1
     assert "missing verified hadolint" in (missing.stdout + missing.stderr).lower()
 
+    # Even with zero files, a missing verified hadolint binary must still fail closed.
+    missing_empty_files = await _run_proc(
+        [sys.executable, str(CHECK_HADOLINT_SCRIPT)],
+        cwd=REPO_ROOT,
+        extra_env={"PREK_HOME": str(empty_cache)},
+    )
+    assert missing_empty_files.returncode == 1
+    assert (
+        "missing verified hadolint"
+        in (missing_empty_files.stdout + missing_empty_files.stderr).lower()
+    )
+
     mod = _load_install_hooks_module()
     _, version = mod.parse_hadolint_pin(REPO_ROOT / ".pre-commit-config.yaml")
     bogus_dir = empty_cache / "tools" / "hadolint" / version
@@ -2525,3 +2539,29 @@ async def test_hadolint_check_fails_closed_strips_env_and_catches_violation(
         cwd=REPO_ROOT,
     )
     assert clean.returncode == 0, clean.stdout + clean.stderr
+
+
+@pytest.mark.anyio
+async def test_prek_hadolint_hook_runs_offline_and_ignores_untracked_config(
+    tmp_path: Path,
+) -> None:
+    """`prek run hadolint` lints Dockerfiles offline and ignores untracked `.hadolint.yaml`."""
+    repo = await _init_full_repo_for_gate(tmp_path / "hadolint-prek-repo")
+    prek_cmd = [str(_prek_bin()), "run", "--config", ".pre-commit-config.yaml", "hadolint"]
+
+    # Clean repository Dockerfile passes via prek offline.
+    ok = await _run_proc([*prek_cmd, "--files", "Dockerfile"], cwd=repo)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    # An untracked .hadolint.yaml attempting to silence DL3007 must be ignored.
+    (repo / ".hadolint.yaml").write_text("ignored:\n  - DL3007\n", encoding="utf-8")
+    (repo / "Dockerfile-bad").write_text("FROM ubuntu:latest\n", encoding="utf-8")
+    (repo / "Containerfile").write_text("FROM alpine:latest\n", encoding="utf-8")
+
+    bad_df = await _run_proc([*prek_cmd, "--files", "Dockerfile-bad"], cwd=repo)
+    assert bad_df.returncode != 0
+    assert "DL3007" in (bad_df.stdout + bad_df.stderr)
+
+    bad_cf = await _run_proc([*prek_cmd, "--files", "Containerfile"], cwd=repo)
+    assert bad_cf.returncode != 0
+    assert "DL3007" in (bad_cf.stdout + bad_cf.stderr)

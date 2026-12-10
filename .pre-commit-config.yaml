@@ -175,3 +175,7 @@ repos:
       - id: hadolint
         name: hadolint (Dockerfiles)
         entry: uv run --frozen --offline --no-sync python scripts/check_hadolint.py
+        language: system
+        args: []
+        types: [file]
+        files: (^|/)((Dockerfile|Containerfile)([.-].*)?|.*\.(Dockerfile|Containerfile))$

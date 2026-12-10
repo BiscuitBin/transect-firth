@@ -250,6 +250,7 @@
       "depNameTemplate": "ghcr.io/astral-sh/uv",
       "depTypeTemplate": "dockerfile-tag-comment",
       "datasourceTemplate": "docker",
+      "extractVersionTemplate": "^(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)$",
       "versioningTemplate": "semver",
       "autoReplaceStringTemplate": "# ghcr.io/astral-sh/uv tag: {{{newValue}}}"
     }

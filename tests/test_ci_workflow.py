@@ -1652,7 +1652,10 @@ async def test_check_summary_verification_script_enforces_needs_results(tmp_path
         script,
         cwd=tmp_path,
         env=isolated_git_env(
-            {"NEEDED_RESULTS": "success success success success", "HAS_NON_SUCCESS": "false"},
+            {
+                "NEEDED_RESULTS": "success success success success success success",
+                "HAS_NON_SUCCESS": "false",
+            },
         ),
     )
     assert ok_rc == 0, ok_err
@@ -1665,7 +1668,7 @@ async def test_check_summary_verification_script_enforces_needs_results(tmp_path
             cwd=tmp_path,
             env=isolated_git_env(
                 {
-                    "NEEDED_RESULTS": f"success {bad_status} success success",
+                    "NEEDED_RESULTS": f"success {bad_status} success success success success",
                     "HAS_NON_SUCCESS": "true",
                 },
             ),

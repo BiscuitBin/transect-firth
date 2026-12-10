@@ -4,6 +4,7 @@
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,15 +64,50 @@ def _normalize_cli_path(path_arg: str) -> str:
     return f"./{path_arg}" if path_arg.startswith("-") else path_arg
 
 
-def _find_repo_config(cwd: Path) -> Path | None:
-    """Locate a repository-root `.hadolint.yaml` or `.hadolint.yml` if present.
+def _is_tracked_root_file(cwd: Path, filename: str) -> bool:
+    """Return whether `filename` is a tracked/staged regular file at the Git worktree root.
 
     Returns:
-        Path to the repository config file, or `None` when absent.
+        `True` if `cwd` is a Git worktree root and `filename` is in the active index.
+    """
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return False
+    top_proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved git executable, fixed args, no shell
+        [git_bin, "rev-parse", "--show-toplevel"],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if top_proc.returncode != 0:
+        return False
+    if Path(top_proc.stdout.strip()).resolve() != cwd.resolve():
+        return False
+    ls_proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved git executable, fixed args, no shell
+        [git_bin, "ls-files", "--error-unmatch", "--", filename],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return ls_proc.returncode == 0
+
+
+def _find_repo_config(cwd: Path) -> Path | None:
+    """Locate a tracked repository-root `.hadolint.yaml` or `.hadolint.yml` if present.
+
+    Untracked worktree files are ignored so an untracked `.hadolint.yaml` cannot weaken
+    rules or expose contents on YAML parse errors during `git commit` or `just check`.
+
+    Returns:
+        Path to the tracked repository config file, or `None` when absent/untracked.
     """
     for name in HADOLINT_CONFIG_NAMES:
         candidate = cwd / name
-        if candidate.is_file():
+        if candidate.is_file() and not candidate.is_symlink() and _is_tracked_root_file(cwd, name):
             return candidate
     return None
 
@@ -87,10 +123,10 @@ def run_hadolint_check(
     Returns:
         Exit code from `hadolint` (0 when clean or when `files` is empty).
     """
+    binary = hadolint_bin or _resolve_verified_hadolint()
     if not files:
         return 0
 
-    binary = hadolint_bin or _resolve_verified_hadolint()
     env = _sanitized_hadolint_env()
     normalized = [_normalize_cli_path(path) for path in files]
     repo_config = _find_repo_config(cwd)

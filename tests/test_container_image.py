@@ -187,6 +187,21 @@ def test_dockerfile_meets_multi_stage_wolfi_pinning_and_nonroot_contract() -> No
     runtime_section = "\n".join(text.splitlines()[runtime_start:])
     assert "python-3.15-base" in runtime_section
     assert "COPY --from=builder /opt/venv /opt/venv" in runtime_section
+    copy_pos = runtime_section.index("COPY --from=builder /opt/venv /opt/venv")
+    label_pos = runtime_section.index("LABEL ")
+    assert copy_pos < label_pos, (
+        "LABEL must appear after COPY --from=builder so release labels do not bust apk cache"
+    )
+    for label_key in (
+        "org.opencontainers.image.title=",
+        "org.opencontainers.image.description=",
+        "org.opencontainers.image.authors=",
+        "org.opencontainers.image.vendor=",
+        "org.opencontainers.image.url=",
+        "org.opencontainers.image.source=",
+        "org.opencontainers.image.licenses=",
+    ):
+        assert label_key in runtime_section
     assert "USER 65532:65532" in runtime_section
     assert 'ENTRYPOINT ["/opt/venv/bin/transect-firth"]' in runtime_section
     for forbidden in ("COPY . ", "COPY src", "COPY tests", "COPY .scratch", "COPY pyproject.toml"):
@@ -274,7 +289,7 @@ Path({str(record_file)!r}).write_text(
 async def test_build_supports_multi_platform_oci_layout_and_rejects_bad_inputs(
     tmp_path: Path,
 ) -> None:
-    """Multi-platform OCI layout export works, while bad platforms or multiple wheels fail."""
+    """Multi-platform OCI layout export forwards explicit tags; bad inputs fail cleanly."""
     record_file = tmp_path / "oci_record.json"
     fake_docker = _write_fake_docker(
         tmp_path / "bin",
@@ -304,6 +319,8 @@ Path({str(record_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8"
         str(dist_dir),
         "--oci-layout",
         str(oci_dest),
+        "--tag",
+        "ghcr.io/biscuitbin/transect-firth:0.0.0",
         "--no-cache",
         extra_env=env,
     )
@@ -312,6 +329,10 @@ Path({str(record_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8"
     assert "--push" not in recorded_args
     assert "--load" not in recorded_args
     assert "--no-cache" in recorded_args
+    assert "--tag" in recorded_args
+    assert recorded_args[recorded_args.index("--tag") + 1] == (
+        "ghcr.io/biscuitbin/transect-firth:0.0.0"
+    )
     assert f"type=oci,dest={oci_dest}" in recorded_args
     assert recorded_args[recorded_args.index("--platform") + 1] == "linux/amd64,linux/arm64"
 
@@ -339,12 +360,14 @@ Path({str(record_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8"
     assert "expected one wheel" in two_wheels.stderr.lower()
 
 
-@pytest.mark.anyio
-async def test_smoke_passes_on_valid_image_and_fails_on_version_or_security_mismatch(
-    tmp_path: Path,
-) -> None:
-    """`smoke` passes on matching version+nonroot+clean runtime and fails on any mismatch."""
+def _make_fake_smoke_docker(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    """Create a scenario-driven fake `docker` binary and call log for `smoke` tests.
+
+    Returns:
+        Tuple of `(scenario_file, calls_file, env)` for driving `_run_container_script`.
+    """
     scenario_file = tmp_path / "scenario.json"
+    calls_file = tmp_path / "docker_calls.jsonl"
     fake_docker = _write_fake_docker(
         tmp_path / "bin",
         f"""
@@ -353,6 +376,9 @@ from pathlib import Path
 
 scenario = json.loads(Path({str(scenario_file)!r}).read_text(encoding="utf-8"))
 args = sys.argv[1:]
+with Path({str(calls_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
 if args[:2] == ["image", "inspect"]:
     if scenario.get("inspect_rc", 0) != 0:
         sys.stderr.write("Error: No such image\\n")
@@ -361,6 +387,10 @@ if args[:2] == ["image", "inspect"]:
     sys.exit(0)
 if args[:1] == ["run"]:
     if "--entrypoint" in args:
+        if "-m" in args:
+            sys.stdout.write(scenario.get("module_stdout", scenario.get("version_stdout", "")))
+            sys.stderr.write(scenario.get("module_stderr", ""))
+            sys.exit(scenario.get("module_rc", 0))
         rc = scenario.get("probe_rc", 0)
         if rc != 0:
             sys.stderr.write(scenario.get("probe_stderr", "probe failed\\n"))
@@ -374,56 +404,66 @@ if args[:1] == ["run"]:
         sys.stdout.write(scenario.get("version_stdout", ""))
         sys.stderr.write(scenario.get("version_stderr", ""))
         sys.exit(scenario.get("version_rc", 0))
+    if args[-1] == "--help":
+        sys.stdout.write(
+            scenario.get("help_stdout", "usage: transect-firth [-h] [--version]\\n"),
+        )
+        sys.stderr.write(scenario.get("help_stderr", ""))
+        sys.exit(scenario.get("help_rc", 0))
 sys.stderr.write(f"unexpected docker args: {{args!r}}\\n")
 sys.exit(2)
 """,
     )
     env = {"PATH": f"{fake_docker.parent}{os.pathsep}{os.environ.get('PATH', '')}"}
+    return scenario_file, calls_file, env
 
+
+def _base_smoke_inspect() -> tuple[dict[str, object], dict[str, object]]:
+    """Return healthy `(base_config, base_inspect)` mappings for fake `docker image inspect`.
+
+    Returns:
+        Tuple of `(config_dict, inspect_dict)`.
+    """
     base_config: dict[str, object] = {
         "User": "65532:65532",
         "Entrypoint": ["/opt/venv/bin/transect-firth"],
+        "Cmd": None,
     }
     base_inspect: dict[str, object] = {
         "Os": "linux",
         "Architecture": "amd64",
         "Config": base_config,
     }
+    return base_config, base_inspect
 
-    # 1. Healthy image passes.
+
+@pytest.mark.anyio
+async def test_smoke_validates_image_metadata_platform_user_entrypoint_and_cmd(
+    tmp_path: Path,
+) -> None:
+    """`smoke` derives `--platform` from inspect and rejects bad User, Entrypoint, Cmd, or arch."""
+    scenario_file, calls_file, env = _make_fake_smoke_docker(tmp_path)
+    base_config, base_inspect = _base_smoke_inspect()
+
+    # 1. Healthy image passes and derives --platform from inspect when omitted.
     scenario_file.write_text(
         json.dumps({"inspect": base_inspect, "version_stdout": "transect-firth 0.0.0\n"}),
         encoding="utf-8",
     )
-    ok = await _run_container_script(
-        "smoke",
-        "--image",
-        "transect-firth:local",
-        "--platform",
-        "linux/amd64",
-        extra_env=env,
-    )
+    ok = await _run_container_script("smoke", "--image", "transect-firth:local", extra_env=env)
     assert ok.returncode == 0, ok.stdout + ok.stderr
     assert "transect-firth 0.0.0" in ok.stdout
+    run_calls = [
+        json.loads(line)
+        for line in calls_file.read_text(encoding="utf-8").splitlines()
+        if json.loads(line)[:1] == ["run"]
+    ]
+    assert run_calls
+    for run_call in run_calls:
+        assert "--platform" in run_call
+        assert run_call[run_call.index("--platform") + 1] == "linux/amd64"
 
-    # 2. Version mismatch fails cleanly.
-    scenario_file.write_text(
-        json.dumps({"inspect": base_inspect, "version_stdout": "transect-firth 9.9.9\n"}),
-        encoding="utf-8",
-    )
-    bad_ver = await _run_container_script(
-        "smoke",
-        "--image",
-        "transect-firth:local",
-        "--platform",
-        "linux/amd64",
-        extra_env=env,
-    )
-    assert bad_ver.returncode != 0
-    assert "0.0.0" in bad_ver.stderr
-    assert "9.9.9" in bad_ver.stderr
-
-    # 3. Root user in image config fails.
+    # 2. Root user in image config fails.
     for bad_user in ("", "0", "0:0", "root", "root:65532", "65532:0"):
         root_inspect: dict[str, object] = {
             **base_inspect,
@@ -442,18 +482,46 @@ sys.exit(2)
         assert res.returncode != 0, f"expected non-root failure for User={bad_user!r}"
         assert "non-root" in res.stderr.lower()
 
-    # 4. Wrong entrypoint fails.
-    bad_ep_inspect: dict[str, object] = {
+    # 3. Wrong entrypoint path or extra args fail.
+    for bad_entrypoint in (
+        ["/bin/sh"],
+        ["/usr/local/bin/transect-firth"],
+        ["/opt/venv/bin/transect-firth", "--extra"],
+    ):
+        bad_ep_inspect: dict[str, object] = {
+            **base_inspect,
+            "Config": {**base_config, "Entrypoint": bad_entrypoint},
+        }
+        scenario_file.write_text(
+            json.dumps({"inspect": bad_ep_inspect, "version_stdout": "transect-firth 0.0.0\n"}),
+            encoding="utf-8",
+        )
+        bad_ep = await _run_container_script(
+            "smoke",
+            "--image",
+            "transect-firth:local",
+            extra_env=env,
+        )
+        assert bad_ep.returncode != 0, f"expected failure for Entrypoint={bad_entrypoint!r}"
+        assert "entrypoint" in bad_ep.stderr.lower()
+
+    # 4. Non-empty Cmd fails.
+    bad_cmd_inspect: dict[str, object] = {
         **base_inspect,
-        "Config": {**base_config, "Entrypoint": ["/bin/sh"]},
+        "Config": {**base_config, "Cmd": ["--help"]},
     }
     scenario_file.write_text(
-        json.dumps({"inspect": bad_ep_inspect, "version_stdout": "transect-firth 0.0.0\n"}),
+        json.dumps({"inspect": bad_cmd_inspect, "version_stdout": "transect-firth 0.0.0\n"}),
         encoding="utf-8",
     )
-    bad_ep = await _run_container_script("smoke", "--image", "transect-firth:local", extra_env=env)
-    assert bad_ep.returncode != 0
-    assert "entrypoint" in bad_ep.stderr.lower()
+    bad_cmd = await _run_container_script(
+        "smoke",
+        "--image",
+        "transect-firth:local",
+        extra_env=env,
+    )
+    assert bad_cmd.returncode != 0
+    assert "cmd" in bad_cmd.stderr.lower()
 
     # 5. Platform architecture mismatch fails.
     scenario_file.write_text(
@@ -471,7 +539,71 @@ sys.exit(2)
     assert bad_arch.returncode != 0
     assert "arm64" in bad_arch.stderr.lower()
 
-    # 6. Probe without completion marker (simulated early exit) fails.
+
+@pytest.mark.anyio
+async def test_smoke_fails_on_version_help_module_or_probe_mismatch(tmp_path: Path) -> None:
+    """`smoke` rejects mismatched `--version`, broken `--help`, bad `python -m`, or bad probe."""
+    scenario_file, _, env = _make_fake_smoke_docker(tmp_path)
+    _, base_inspect = _base_smoke_inspect()
+
+    # 1. Version mismatch fails cleanly.
+    scenario_file.write_text(
+        json.dumps({"inspect": base_inspect, "version_stdout": "transect-firth 9.9.9\n"}),
+        encoding="utf-8",
+    )
+    bad_ver = await _run_container_script(
+        "smoke",
+        "--image",
+        "transect-firth:local",
+        "--platform",
+        "linux/amd64",
+        extra_env=env,
+    )
+    assert bad_ver.returncode != 0
+    assert "0.0.0" in bad_ver.stderr
+    assert "9.9.9" in bad_ver.stderr
+
+    # 2. Broken --help fails.
+    scenario_file.write_text(
+        json.dumps(
+            {
+                "inspect": base_inspect,
+                "version_stdout": "transect-firth 0.0.0\n",
+                "help_stdout": "unrelated output\n",
+            },
+        ),
+        encoding="utf-8",
+    )
+    bad_help = await _run_container_script(
+        "smoke",
+        "--image",
+        "transect-firth:local",
+        extra_env=env,
+    )
+    assert bad_help.returncode != 0
+    assert "--help" in bad_help.stderr
+
+    # 3. Mismatched python -m transect_firth --version fails.
+    scenario_file.write_text(
+        json.dumps(
+            {
+                "inspect": base_inspect,
+                "version_stdout": "transect-firth 0.0.0\n",
+                "module_stdout": "transect-firth 9.9.9\n",
+            },
+        ),
+        encoding="utf-8",
+    )
+    bad_mod = await _run_container_script(
+        "smoke",
+        "--image",
+        "transect-firth:local",
+        extra_env=env,
+    )
+    assert bad_mod.returncode != 0
+    assert "transect_firth" in bad_mod.stderr
+
+    # 4. Probe without completion marker (simulated early exit) fails.
     scenario_file.write_text(
         json.dumps(
             {

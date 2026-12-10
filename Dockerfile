@@ -24,15 +24,21 @@ RUN test -n "${WHEEL_FILENAME}" \
   fi \
   && uv pip install --python /opt/venv/bin/python --no-cache --compile-bytecode --no-deps "/build/${WHEEL_FILENAME}" \
   && uv pip check --python /opt/venv/bin/python \
-  && rm -f /opt/venv/bin/activate /opt/venv/bin/activate.* /opt/venv/bin/pydoc.bat
+  && rm -f \
+    /opt/venv/bin/activate \
+    /opt/venv/bin/activate.* \
+    /opt/venv/bin/activate_this.py \
+    /opt/venv/bin/deactivate.bat \
+    /opt/venv/bin/pydoc.bat \
+    /opt/venv/.gitignore \
+    /opt/venv/.lock \
+    /opt/venv/CACHEDIR.TAG \
+    /opt/venv/lib/python*/site-packages/*.dist-info/direct_url.json \
+    /opt/venv/lib/python*/site-packages/*.dist-info/uv_cache.json \
+    /opt/venv/lib/python*/site-packages/*.dist-info/REQUESTED
 
 # cgr.dev/chainguard/wolfi-base tag: latest (Dockerfile syntax forbids inline comments on FROM)
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:d755c5d7723c17bc9a1baed5b1461ebf50e94a39c7b306dfee2862eeb8ff4dcc AS runtime
-
-LABEL org.opencontainers.image.title="transect-firth" \
-  org.opencontainers.image.description="MVP HTTP receiver for Transect DuckDB database files." \
-  org.opencontainers.image.source="https://github.com/BiscuitBin/transect-firth" \
-  org.opencontainers.image.licenses="Apache-2.0"
 
 # Wolfi is a rolling apk repository; pinning an exact apk revision breaks rebuilds when
 # Chainguard prunes superseded revisions and blocks rolling security fixes.
@@ -41,6 +47,14 @@ RUN apk add --no-cache python-3.15-base \
   && rm -rf /usr/lib/python3.15/ensurepip /usr/lib/python3.15/turtledemo /usr/bin/pydoc3.15 /usr/share/python-wheels
 
 COPY --from=builder /opt/venv /opt/venv
+
+LABEL org.opencontainers.image.title="transect-firth" \
+  org.opencontainers.image.description="MVP HTTP receiver for Transect DuckDB database files." \
+  org.opencontainers.image.authors="Steven Cutting" \
+  org.opencontainers.image.vendor="BiscuitBin" \
+  org.opencontainers.image.url="https://github.com/BiscuitBin/transect-firth" \
+  org.opencontainers.image.source="https://github.com/BiscuitBin/transect-firth" \
+  org.opencontainers.image.licenses="Apache-2.0"
 
 ENV PATH="/opt/venv/bin:${PATH}" \
   PYTHONDONTWRITEBYTECODE="1" \
