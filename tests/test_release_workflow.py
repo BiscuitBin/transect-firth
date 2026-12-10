@@ -510,9 +510,9 @@ def _validate_read_only_step(job_id: str, step: dict[str, object]) -> list[str]:
     if uses.startswith("actions/checkout@"):
         if with_cfg.get("persist-credentials") is not False:
             errors.append(f"job {job_id!r} checkout must set persist-credentials: false")
-        if job_id != "verify" and with_cfg.get("ref") != "${{ needs.verify.outputs.commit }}":
+        if "ref" in with_cfg:
             errors.append(
-                f"job {job_id!r} checkout must pin ref to needs.verify.outputs.commit",
+                f"job {job_id!r} checkout must omit dynamic 'ref:' (use default github.sha)",
             )
     elif uses == "./.github/actions/setup":
         if with_cfg.get("cache") != "false":
@@ -559,6 +559,17 @@ def _validate_read_only_job(job_id: str, raw_job: object) -> list[str]:
     errors.extend(_validate_no_run_expressions_and_bash(job_id, steps))
     for step in steps:
         errors.extend(_validate_read_only_step(job_id, step))
+    if job_id != "verify":
+        has_head_check = any(
+            (_as_dict(step.get("env")) or {}).get("VERIFIED_COMMIT")
+            == "${{ needs.verify.outputs.commit }}"
+            and "git rev-parse HEAD" in str(step.get("run", ""))
+            for step in steps
+        )
+        if not has_head_check:
+            errors.append(
+                f"job {job_id!r} must confirm checked-out HEAD equals needs.verify.outputs.commit",
+            )
     return errors
 
 

@@ -108,8 +108,14 @@ jobs:
       - name: Check out verified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
+      - name: Confirm checkout matches verified commit
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VERIFIED_COMMIT"
       - name: Set up toolchain and worktree without caches
         uses: ./.github/actions/setup
         with:
@@ -140,8 +146,14 @@ jobs:
       - name: Check out verified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
+      - name: Confirm checkout matches verified commit
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VERIFIED_COMMIT"
       - name: Set up pinned uv and just without caches
         uses: ./.github/actions/setup
         with:
@@ -212,8 +224,14 @@ jobs:
       - name: Check out verified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
+      - name: Confirm checkout matches verified commit
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VERIFIED_COMMIT"
       - name: Set up pinned uv and just without caches
         uses: ./.github/actions/setup
         with:
@@ -293,8 +311,14 @@ jobs:
       - name: Check out verified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
+      - name: Confirm checkout matches verified commit
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VERIFIED_COMMIT"
       - name: Set up pinned uv and just without caches
         uses: ./.github/actions/setup
         with:
