@@ -57,6 +57,7 @@ Automated dependency updates arrive through [Renovate](renovate.json) on an earl
 
 - Python runtime dependencies, dev dependencies, and the `hatchling` build-backend pin in [pyproject.toml](pyproject.toml), plus [uv.lock](uv.lock);
 - `uv` across `[tool.uv] required-version` in [pyproject.toml](pyproject.toml) and `astral-sh/setup-uv` in [.github/actions/setup/action.yml](.github/actions/setup/action.yml) (grouped together);
+- `alliumpy` across [pyproject.toml](pyproject.toml) and [docs/specs/spec-gate.toml](docs/specs/spec-gate.toml) (grouped together);
 - third-party `prek` hook commit SHAs (preserving `# vX.Y.Z` comments) in [.pre-commit-config.yaml](.pre-commit-config.yaml) and [.pre-commit-fix.yaml](.pre-commit-fix.yaml), with `markdownlint-cli2` grouped across both configs;
 - `LYCHEE_VERSION` in [.pre-commit-config.yaml](.pre-commit-config.yaml) (grouped with the `lycheeverse/lychee` hook commit) and `TAPLO_VERSION` in [scripts/install_hooks.py](scripts/install_hooks.py);
 - GitHub Actions commit digests across `.github/`;

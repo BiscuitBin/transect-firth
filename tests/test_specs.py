@@ -4,6 +4,7 @@
 
 import importlib.metadata
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -1347,6 +1348,105 @@ async def test_root_spec_matches_observed_cli_behaviour_on_both_entry_points() -
 
     # EquivalentEntryPoints: console script and `python -m transect_firth` are byte-identical.
     assert outputs_by_entry["console_script"] == outputs_by_entry["module_entry"]
+
+
+def _run_recursive_regex(match_strings: list[str], content: str) -> list[re.Match[str]]:
+    slices = [content]
+    final_matches: list[re.Match[str]] = []
+    for idx, raw_pattern in enumerate(match_strings):
+        compiled = re.compile(re.sub(r"\(\?<([A-Za-z_][A-Za-z0-9_]*)>", r"(?P<\1>", raw_pattern))
+        next_slices: list[str] = []
+        for text_slice in slices:
+            found = list(compiled.finditer(text_slice))
+            if idx == len(match_strings) - 1:
+                final_matches.extend(found)
+            else:
+                next_slices.extend(match.group(0) for match in found)
+        slices = next_slices
+    return final_matches
+
+
+def _assert_alliumpy_renovate_manager(
+    managers: list[dict[str, object]],
+    dep_type: str,
+    expected_val: str,
+    spec_gate_text: str,
+) -> dict[str, object]:
+    mgr = next(m for m in managers if m.get("depTypeTemplate") == dep_type)
+    assert mgr.get("depNameTemplate") == "alliumpy"
+    assert mgr.get("datasourceTemplate") == "pypi"
+    assert mgr.get("versioningTemplate") == "pep440"
+    assert mgr.get("managerFilePatterns") == ["/^docs/specs/spec-gate\\.toml$/"]
+
+    raw_match_strings = mgr["matchStrings"]
+    assert isinstance(raw_match_strings, list)
+    match_strings = [str(item) for item in raw_match_strings]
+    matches = _run_recursive_regex(match_strings, spec_gate_text)
+    assert len(matches) == 1
+    assert matches[0].groupdict()["currentValue"] == expected_val
+    template = str(mgr["autoReplaceStringTemplate"])
+    rendered = template.replace(
+        "{{{indentation}}}",
+        matches[0].groupdict().get("indentation", ""),
+    ).replace("{{{newValue}}}", expected_val)
+    assert rendered == matches[0].group(0)
+
+    # Decoy table and commented lines must never match.
+    decoy = (
+        '[other]\ndistribution_version = "9.9.9"\nallium_version = "9.9.9"\n\n'
+        "[alliumpy]\n"
+        '# distribution_version = "0.0.1"\n'
+        '# allium_version = "0.0.1"\n'
+    )
+    assert _run_recursive_regex(match_strings, decoy) == []
+    return mgr
+
+
+def test_renovate_groups_alliumpy_pin_and_spec_gate_version_record() -> None:
+    """`renovate.json` groups `alliumpy` across `pyproject.toml` and `spec-gate.toml`."""
+    renovate_path = REPO_ROOT / "renovate.json"
+    assert renovate_path.is_file()
+    data = json.loads(renovate_path.read_text(encoding="utf-8"))
+
+    rules: list[dict[str, object]] = data["packageRules"]
+    assert any(
+        rule.get("matchPackageNames") == ["alliumpy"] and rule.get("groupName") == "alliumpy"
+        for rule in rules
+    )
+
+    mod = _load_spec_gate_module()
+    cfg = mod.load_config(SPEC_GATE_CONFIG)
+    spec_gate_text = SPEC_GATE_CONFIG.read_text(encoding="utf-8")
+    managers: list[dict[str, object]] = data["customManagers"]
+
+    _assert_alliumpy_renovate_manager(
+        managers,
+        "alliumpy-distribution-version",
+        cfg.distribution_version,
+        spec_gate_text,
+    )
+    upstream_mgr = _assert_alliumpy_renovate_manager(
+        managers,
+        "alliumpy-upstream-version",
+        cfg.allium_version,
+        spec_gate_text,
+    )
+    extract_re = re.compile(
+        re.sub(
+            r"\(\?<([A-Za-z_][A-Za-z0-9_]*)>",
+            r"(?P<\1>",
+            str(upstream_mgr["extractVersionTemplate"]),
+        ),
+    )
+    for raw_ver, expected_upstream in (
+        ("3.6.1.post1", "3.6.1"),
+        ("3.7.2.post2", "3.7.2"),
+        ("3.7.2", "3.7.2"),
+    ):
+        matched = extract_re.search(raw_ver)
+        assert matched is not None
+        assert matched.group("version") == expected_upstream
+    assert extract_re.search("3.8.0rc1") is None
 
 
 def test_no_allium_agent_skills_are_vendored() -> None:
