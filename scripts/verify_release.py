@@ -40,6 +40,13 @@ _ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
 _LINK_REF_RE = re.compile(
     r"^\[(?:Unreleased|(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\]:\s+\S+",
 )
+_ANY_LINK_REF_RE = re.compile(r"^\[[^\]]+\]:\s+\S+")
+_HRULE_RE = re.compile(r"^(?:[-*_]\s*){3,}$")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_ALLOWED_PLATFORM_VARIANTS: dict[str, frozenset[str]] = {
+    "linux/amd64": frozenset({""}),
+    "linux/arm64": frozenset({"", "v8"}),
+}
 
 _INDEX_MEDIA_TYPES = frozenset(
     {
@@ -165,27 +172,35 @@ def _validate_tag_ref(ref: str, ref_name: str) -> None:
         raise ReleaseVerifyError(msg)
 
 
-def _resolve_mode(
-    *,
-    event_name: str,
-    ref_type: str,
-    ref: str,
-    ref_name: str,
-    publish_input: str,
-) -> ReleaseMode:
-    """Validate workflow trigger event, ref shape, and `publish` input strictly.
+def _resolve_mode(args: argparse.Namespace) -> ReleaseMode:
+    """Validate workflow trigger event, ref shape, publish gate, and `publish` input strictly.
 
     Returns:
         Resolved `ReleaseMode` describing publish vs dry-run execution.
 
     Raises:
-        ReleaseVerifyError: If the event, ref, or `publish` input is disallowed.
+        ReleaseVerifyError: If the event, ref, publish gate, or `publish` input is disallowed.
     """
+    event_name = str(args.event_name)
+    ref_type = str(args.ref_type)
+    ref = str(args.ref)
+    ref_name = str(args.ref_name)
+    publish_input = str(args.publish_input)
+    publish_enabled = str(args.publish_enabled)
+
     if event_name == "push":
         if ref_type != "tag":
             msg = f"push event must run on ref_type 'tag', got {ref_type!r}"
             raise ReleaseVerifyError(msg)
         _validate_tag_ref(ref, ref_name)
+        if publish_enabled.strip().lower() != "true":
+            msg = (
+                "publishing is disabled (RELEASE_PUBLISH_ENABLED is not 'true'): "
+                "configure the protected 'release' environment and v* tag protection "
+                "ruleset first, then set repository variable RELEASE_PUBLISH_ENABLED=true "
+                "(see docs/release.md)"
+            )
+            raise ReleaseVerifyError(msg)
         return ReleaseMode(publish=True, is_dry_run=False, is_tag_ref=True, tag=ref_name)
 
     if event_name != "workflow_dispatch":
@@ -418,11 +433,56 @@ def _collect_changelog_sections(lines: Sequence[str], version: str) -> list[list
     return matched_sections
 
 
+def _has_visible_changelog_content(section_lines: Sequence[str]) -> bool:
+    """Check whether `section_lines` contain visible release-note content.
+
+    Rejects comment-only sections (such as `<!-- TODO -->`), unclosed HTML comments,
+    headings alone, horizontal rules alone, link reference definitions alone, and empty
+    fenced code blocks.
+
+    Returns:
+        `True` if at least one visible non-heading content line exists, else `False`.
+    """
+    cleaned = _HTML_COMMENT_RE.sub("", "\n".join(section_lines))
+    if "<!--" in cleaned:
+        return False
+
+    in_fence = False
+    fence_char = ""
+    fence_has_content = False
+    for line in cleaned.splitlines():
+        prev_in_fence = in_fence
+        in_fence, fence_char, is_fence_line = _update_fence_state(
+            line,
+            in_fence=in_fence,
+            fence_char=fence_char,
+        )
+        if is_fence_line:
+            if prev_in_fence and not in_fence and fence_has_content:
+                return True
+            fence_has_content = False
+            continue
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if in_fence:
+            fence_has_content = True
+            continue
+        if (
+            stripped.startswith("#")
+            or _HRULE_RE.fullmatch(stripped)
+            or _ANY_LINK_REF_RE.match(stripped)
+        ):
+            continue
+        return True
+    return False
+
+
 def _extract_changelog_section(changelog_path: Path, version: str) -> str | None:
     """Extract the unique dated `## [<version>] - YYYY-MM-DD` section from `CHANGELOG.md`.
 
     Returns:
-        Trimmed section text (ending with a newline) if present and non-empty, else `None`.
+        Trimmed section text (ending with a newline) if present with visible content, else `None`.
 
     Raises:
         ReleaseVerifyError: If `CHANGELOG.md` is unreadable, has a duplicate section, or uses an
@@ -443,12 +503,7 @@ def _extract_changelog_section(changelog_path: Path, version: str) -> str | None
         return None
 
     section_lines = matched_sections[0]
-    has_content = any(
-        stripped and not stripped.startswith("#")
-        for line in section_lines
-        if (stripped := line.strip()) is not None
-    )
-    if not has_content:
+    if not _has_visible_changelog_content(section_lines):
         return None
 
     body = "\n".join(section_lines).strip()
@@ -465,13 +520,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         ReleaseVerifyError: If any release guard fails.
     """
     repo_root = Path(args.repo_root).resolve()
-    mode = _resolve_mode(
-        event_name=args.event_name,
-        ref_type=args.ref_type,
-        ref=args.ref,
-        ref_name=args.ref_name,
-        publish_input=args.publish_input,
-    )
+    mode = _resolve_mode(args)
     _pkg_name, version = _read_package_metadata(repo_root)
     commit_sha, main_status = _verify_git_commit_and_ancestry(
         repo_root=repo_root,
@@ -485,12 +534,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     notes_sha256 = ""
     if notes is None:
         detail = (
-            f"CHANGELOG.md must contain exactly one non-empty section headed "
-            f"'## [{version}] - YYYY-MM-DD'"
+            f"CHANGELOG.md must contain exactly one dated section headed "
+            f"'## [{version}] - YYYY-MM-DD' with visible release-note content"
         )
-        if mode.publish or mode.is_tag_ref:
+        if mode.publish or mode.is_tag_ref or version != "0.0.0":
             raise ReleaseVerifyError(detail)
-        sys.stdout.write(f"::warning::{detail} (allowed only in branch dry run)\n")
+        sys.stdout.write(
+            f"::warning::{detail} (allowed only for bootstrap 0.0.0 branch dry run)\n"
+        )
         changelog_status = "missing_dry_run"
     else:
         changelog_status = "present"
@@ -638,6 +689,38 @@ def _verify_oci_blob(oci_dir: Path, descriptor: dict[str, object], *, label: str
     return blob_path
 
 
+def _validate_platform_variant(
+    platform_name: str,
+    raw_variant: object,
+    *,
+    label: str,
+) -> str:
+    """Validate an OCI platform `variant` field against the supported baseline for `platform_name`.
+
+    Returns:
+        Validated variant string (`""` if omitted).
+
+    Raises:
+        ReleaseVerifyError: If `variant` is not a string or is unsupported for `platform_name`.
+    """
+    if raw_variant is None:
+        variant = ""
+    elif isinstance(raw_variant, str):
+        variant = raw_variant
+    else:
+        msg = f"{label}: invalid non-string platform variant {raw_variant!r}"
+        raise ReleaseVerifyError(msg)
+
+    allowed = _ALLOWED_PLATFORM_VARIANTS.get(platform_name)
+    if allowed is not None and variant not in allowed:
+        msg = (
+            f"{label}: unsupported CPU variant {variant!r} for {platform_name} "
+            f"(allowed: {sorted(allowed)})"
+        )
+        raise ReleaseVerifyError(msg)
+    return variant
+
+
 def _verify_platform_manifest(
     oci_dir: Path,
     descriptor: dict[str, object],
@@ -671,20 +754,36 @@ def _verify_platform_manifest(
     config_obj = _read_json_object(config_blob, label=f"config ({platform_name})")
     cfg_os = config_obj.get("os")
     cfg_arch = config_obj.get("architecture")
-    cfg_variant = config_obj.get("variant")
-    if isinstance(cfg_os, str) and isinstance(cfg_arch, str):
-        has_variant = len(platform_name.split("/")) > EXPECTED_PLATFORM_COUNT
-        actual_platform = f"{cfg_os}/{cfg_arch}"
-        if isinstance(cfg_variant, str) and cfg_variant and has_variant:
-            actual_platform = f"{actual_platform}/{cfg_variant}"
-        if actual_platform != platform_name:
-            msg = (
-                f"platform {platform_name}: config JSON declares {actual_platform!r}, "
-                f"expected {platform_name!r}"
-            )
-            raise ReleaseVerifyError(msg)
-    else:
+    if not isinstance(cfg_os, str) or not isinstance(cfg_arch, str):
         msg = f"platform {platform_name}: config JSON missing string os/architecture"
+        raise ReleaseVerifyError(msg)
+    actual_platform = f"{cfg_os}/{cfg_arch}"
+    if actual_platform != platform_name:
+        msg = (
+            f"platform {platform_name}: config JSON declares {actual_platform!r}, "
+            f"expected {platform_name!r}"
+        )
+        raise ReleaseVerifyError(msg)
+    cfg_variant = _validate_platform_variant(
+        platform_name,
+        config_obj.get("variant"),
+        label=f"config ({platform_name})",
+    )
+    raw_desc_platform = descriptor.get("platform")
+    desc_variant = (
+        _validate_platform_variant(
+            platform_name,
+            raw_desc_platform.get("variant"),
+            label=f"descriptor ({platform_name})",
+        )
+        if isinstance(raw_desc_platform, dict)
+        else ""
+    )
+    if desc_variant and cfg_variant and cfg_variant != desc_variant:
+        msg = (
+            f"platform {platform_name}: config variant {cfg_variant!r} disagrees with "
+            f"descriptor variant {desc_variant!r}"
+        )
         raise ReleaseVerifyError(msg)
 
     layers = manifest.get("layers")
@@ -749,7 +848,7 @@ def _parse_platform_entry(entry: object) -> tuple[str, dict[str, object]]:
         Tuple of `("<os>/<arch>", descriptor_dict)`.
 
     Raises:
-        ReleaseVerifyError: If the entry or its platform object is malformed.
+        ReleaseVerifyError: If the entry, platform fields, or CPU variant are invalid.
     """
     if not isinstance(entry, dict):
         msg = "OCI image index manifest entry must be an object"
@@ -764,7 +863,13 @@ def _parse_platform_entry(entry: object) -> tuple[str, dict[str, object]]:
     if not isinstance(os_name, str) or not isinstance(arch, str):
         msg = f"OCI manifest has invalid platform descriptor: {platform_obj!r}"
         raise ReleaseVerifyError(msg)
-    return f"{os_name}/{arch}", desc
+    platform_name = f"{os_name}/{arch}"
+    _validate_platform_variant(
+        platform_name,
+        platform_obj.get("variant"),
+        label=f"OCI index descriptor ({platform_name})",
+    )
+    return platform_name, desc
 
 
 def _inspect_oci_layout_dir(
@@ -1221,6 +1326,7 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_p.add_argument("--ref", required=True)
     verify_p.add_argument("--ref-name", required=True)
     verify_p.add_argument("--publish-input", default="")
+    verify_p.add_argument("--publish-enabled", default="")
     verify_p.add_argument("--commit", default="HEAD")
     verify_p.add_argument("--main-ref", default="origin/main")
     verify_p.add_argument("--write-notes")

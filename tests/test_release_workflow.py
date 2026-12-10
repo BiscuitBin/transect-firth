@@ -38,7 +38,7 @@ SHA256_HEX_LEN = 64
 
 ALLOWED_RELEASE_TRIGGERS = frozenset({"push", "workflow_dispatch"})
 EXPECTED_READ_ONLY_JOBS = frozenset(
-    {"verify", "check", "build-distributions", "build-image", "guards"},
+    {"verify", "check", "build-and-smoke", "guards"},
 )
 EXPECTED_ALL_JOBS = EXPECTED_READ_ONLY_JOBS | {"publish"}
 EXPECTED_PUBLISH_PERMISSIONS: dict[str, str] = {
@@ -60,10 +60,10 @@ FORBIDDEN_NON_PUBLISH_TOKEN_PATTERNS = (
 REQUIRED_PUBLISH_IF_CLAUSES = (
     "success()",
     "github.repository == 'BiscuitBin/transect-firth'",
+    "vars.RELEASE_PUBLISH_ENABLED == 'true'",
     "needs.verify.result == 'success'",
     "needs.check.result == 'success'",
-    "needs.build-distributions.result == 'success'",
-    "needs.build-image.result == 'success'",
+    "needs.build-and-smoke.result == 'success'",
     "needs.guards.result == 'success'",
     "github.event_name == 'push'",
     "github.ref_type == 'tag'",
@@ -501,17 +501,44 @@ def _validate_docker_setup_step(
     return errors
 
 
-def _validate_read_only_step(job_id: str, step: dict[str, object]) -> list[str]:
-    """Validate checkout, setup cache, attestation ban, and Docker image pins on one step.
+def _validate_read_only_step_condition(job_id: str, step: dict[str, object]) -> list[str]:
+    """Validate that only upload-artifact steps carry `if:` (strictly gating on publish).
 
     Returns:
-        Validation error messages for unsafe action inputs on `step`.
+        Validation error messages for missing upload gates or forbidden step conditions.
     """
     uses = step.get("uses")
-    if not isinstance(uses, str):
+    if isinstance(uses, str) and uses.startswith("actions/upload-artifact@"):
+        step_if = str(step.get("if") or "")
+        expected_if = (
+            "steps.verify.outputs.publish == 'true'"
+            if job_id == "verify"
+            else "needs.verify.outputs.publish == 'true'"
+        )
+        if step_if != expected_if:
+            return [
+                (
+                    f"job {job_id!r} upload-artifact step must gate strictly on {expected_if!r}, "
+                    f"got {step_if!r}"
+                ),
+            ]
         return []
+    if "if" in step:
+        return [f"read-only job {job_id!r} step {step.get('name')!r} must not declare 'if:'"]
+    return []
+
+
+def _validate_read_only_step(job_id: str, step: dict[str, object]) -> list[str]:
+    """Validate checkout, setup cache, artifact upload gating, step conditions, and Docker pins.
+
+    Returns:
+        Validation error messages for unsafe action inputs or step conditions on `step`.
+    """
+    errors = _validate_read_only_step_condition(job_id, step)
+    uses = step.get("uses")
+    if not isinstance(uses, str):
+        return errors
     with_cfg = _as_dict(step.get("with")) or {}
-    errors: list[str] = []
     if uses.startswith("actions/checkout@"):
         if with_cfg.get("persist-credentials") is not False:
             errors.append(f"job {job_id!r} checkout must set persist-credentials: false")
@@ -530,10 +557,10 @@ def _validate_read_only_step(job_id: str, step: dict[str, object]) -> list[str]:
 
 
 def _validate_read_only_job(job_id: str, raw_job: object) -> list[str]:
-    """Validate one non-publish job is strictly read-only, uncached, and secret-free.
+    """Validate one non-publish job is read-only, unconditional, uncached, and secret-free.
 
     Returns:
-        Validation error messages for permission, checkout, cache, or secret regressions.
+        Validation error messages for permission, condition, checkout, or secret regressions.
     """
     job = _as_dict(raw_job)
     if job is None:
@@ -544,6 +571,7 @@ def _validate_read_only_job(job_id: str, raw_job: object) -> list[str]:
             job.get("permissions") == {"contents": "read"},
             f"job {job_id!r} must declare read-only permissions: contents: read",
         ),
+        ("if" not in job, f"read-only job {job_id!r} must not declare job-level 'if:'"),
         ("environment" not in job, f"non-publish job {job_id!r} must not declare 'environment'"),
         ("concurrency" not in job, f"job {job_id!r} must not override top-level concurrency"),
         ("continue-on-error" not in job, f"job {job_id!r} must not declare 'continue-on-error'"),
@@ -564,7 +592,18 @@ def _validate_read_only_job(job_id: str, raw_job: object) -> list[str]:
     errors.extend(_validate_no_run_expressions_and_bash(job_id, steps))
     for step in steps:
         errors.extend(_validate_read_only_step(job_id, step))
-    if job_id != "verify":
+    if job_id == "verify":
+        has_publish_enabled = any(
+            (_as_dict(step.get("env")) or {}).get("RELEASE_PUBLISH_ENABLED")
+            == "${{ vars.RELEASE_PUBLISH_ENABLED }}"
+            and "--publish-enabled=" in str(step.get("run", ""))
+            for step in steps
+        )
+        if not has_publish_enabled:
+            errors.append(
+                "verify job must pass vars.RELEASE_PUBLISH_ENABLED via --publish-enabled=",
+            )
+    else:
         has_head_check = any(
             (_as_dict(step.get("env")) or {}).get("VERIFIED_COMMIT")
             == "${{ needs.verify.outputs.commit }}"
@@ -578,6 +617,73 @@ def _validate_read_only_job(job_id: str, raw_job: object) -> list[str]:
     return errors
 
 
+def _validate_publish_step_ordering(steps: list[dict[str, object]]) -> list[str]:
+    """Validate pre-push tag re-check, GHCR logout after image attestation, and pre-release check.
+
+    Returns:
+        Validation error messages for missing ordering or TOCTOU/logout invariants.
+    """
+    errors: list[str] = []
+    push_idx: int | None = None
+    attest_img_idx: int | None = None
+    logout_idx: int | None = None
+    attest_dist_idx: int | None = None
+    release_idx: int | None = None
+
+    for idx, step in enumerate(steps):
+        run_txt = str(step.get("run", ""))
+        uses = str(step.get("uses", ""))
+        with_cfg = _as_dict(step.get("with")) or {}
+        if "push /oci" in run_txt:
+            push_idx = idx
+        if (
+            uses.startswith("actions/attest-build-provenance@")
+            and with_cfg.get(
+                "push-to-registry",
+            )
+            is True
+        ):
+            attest_img_idx = idx
+        if "docker logout ghcr.io" in run_txt:
+            logout_idx = idx
+        if (
+            uses.startswith("actions/attest-build-provenance@")
+            and with_cfg.get(
+                "subject-path",
+            )
+            == "dist/*"
+        ):
+            attest_dist_idx = idx
+        if "gh release create" in run_txt:
+            release_idx = idx
+
+    if (
+        push_idx is None
+        or push_idx == 0
+        or "git/ref/tags/"
+        not in str(
+            steps[push_idx - 1].get("run", ""),
+        )
+    ):
+        errors.append(
+            "publish job must re-verify tag commit immediately before pushing image to GHCR",
+        )
+    if (
+        logout_idx is None
+        or attest_img_idx is None
+        or attest_dist_idx is None
+        or not (attest_img_idx < logout_idx < attest_dist_idx)
+    ):
+        errors.append(
+            "publish job must log out of GHCR immediately after image attestation",
+        )
+    if release_idx is None or "git/ref/tags/" not in str(steps[release_idx].get("run", "")):
+        errors.append(
+            "publish job must re-verify tag commit immediately before gh release create",
+        )
+    return errors
+
+
 def _validate_publish_steps(steps: list[dict[str, object]]) -> list[str]:
     """Validate `publish` checks out nothing, re-checks tag/digests, guards, and attests.
 
@@ -588,9 +694,11 @@ def _validate_publish_steps(steps: list[dict[str, object]]) -> list[str]:
     all_runs = "\n".join(str(step.get("run", "")) for step in steps)
     attest_image_ok = False
     attest_dist_ok = False
-    expected_digest_expr = "${{ needs.build-image.outputs.image_digest }}"
+    expected_digest_expr = "${{ needs.build-and-smoke.outputs.image_digest }}"
 
     for step in steps:
+        if "if" in step:
+            errors.append(f"publish step {step.get('name')!r} must not declare 'if:'")
         uses = step.get("uses")
         if isinstance(uses, str):
             if uses.startswith("actions/checkout@"):
@@ -609,17 +717,7 @@ def _validate_publish_steps(steps: list[dict[str, object]]) -> list[str]:
                 elif with_cfg.get("subject-path") == "dist/*":
                     attest_dist_ok = True
 
-    release_create_has_tag_recheck = any(
-        "gh release create" in str(step.get("run", ""))
-        and "git/ref/tags/" in str(step.get("run", ""))
-        for step in steps
-    )
-
     checks = (
-        (
-            "git/ref/tags/" in all_runs and release_create_has_tag_recheck,
-            "publish job must re-check tag commit after approval and right before release create",
-        ),
         (
             "sha256sum" in all_runs,
             "publish job must re-verify downloaded artefact SHA-256 digests",
@@ -660,6 +758,7 @@ def _validate_publish_steps(steps: list[dict[str, object]]) -> list[str]:
         ),
     )
     errors.extend(msg for ok, msg in checks if not ok)
+    errors.extend(_validate_publish_step_ordering(steps))
     return errors
 
 
@@ -716,43 +815,56 @@ def _validate_publish_job(raw_publish: object) -> list[str]:
     return errors
 
 
-def _validate_build_image_steps(raw_job: object) -> list[str]:
-    """Validate `build-image` disables BuildKit default attestations and smokes exact OCI output.
+def _validate_build_and_smoke_steps(raw_job: object) -> list[str]:
+    """Validate `build-and-smoke` unconditionally builds and smokes dists and both image arches.
 
     Returns:
-        Validation error messages for missing Buildx env flags or smoke steps.
+        Validation error messages for missing Buildx env flags, wheel smoke, or dual-arch smoke.
     """
-    img_job = _as_dict(raw_job)
-    img_steps = _as_step_list(img_job.get("steps")) if img_job is not None else None
-    if img_steps is None:
-        return ["release 'build-image' job must define a steps sequence"]
+    build_job = _as_dict(raw_job)
+    steps = _as_step_list(build_job.get("steps")) if build_job is not None else None
+    if steps is None:
+        return ["release 'build-and-smoke' job must define a steps sequence"]
 
-    has_build = any(
-        "just image" in str(step.get("run", ""))
-        and "--oci-layout" in str(step.get("run", ""))
-        and (_as_dict(step.get("env")) or {}).get("BUILDX_NO_DEFAULT_ATTESTATIONS") == "1"
-        for step in img_steps
+    has_wheel_smoke = any(
+        "if" not in step and "just wheel-smoke --dist-dir" in str(step.get("run", ""))
+        for step in steps
     )
-    img_runs = "\n".join(str(step.get("run", "")) for step in img_steps)
+    has_image_build = any(
+        "if" not in step
+        and "just image" in str(step.get("run", ""))
+        and "--oci-layout" in str(step.get("run", ""))
+        and "linux/amd64,linux/arm64" in str(step.get("run", ""))
+        and (_as_dict(step.get("env")) or {}).get("BUILDX_NO_DEFAULT_ATTESTATIONS") == "1"
+        for step in steps
+    )
+    has_image_smoke = any(
+        "if" not in step
+        and "export-docker-load" in str(step.get("run", ""))
+        and "docker load -i" in str(step.get("run", ""))
+        and "just image-smoke" in str(step.get("run", ""))
+        and "linux/amd64" in str(step.get("run", ""))
+        and "linux/arm64" in str(step.get("run", ""))
+        for step in steps
+    )
     checks = (
         (
-            "verify_release.py dist" in img_runs,
-            "release 'build-image' job must validate downloaded dist/ via verify_release.py dist",
+            has_wheel_smoke,
+            "release 'build-and-smoke' job must unconditionally run 'just wheel-smoke --dist-dir'",
         ),
         (
-            has_build,
+            has_image_build,
             (
-                "release 'build-image' job must invoke 'just image --oci-layout' with "
+                "release 'build-and-smoke' job must unconditionally invoke "
+                "'just image --platform linux/amd64,linux/arm64 --oci-layout' with "
                 "BUILDX_NO_DEFAULT_ATTESTATIONS: '1'"
             ),
         ),
         (
-            "export-docker-load" in img_runs
-            and "docker load -i" in img_runs
-            and "just image-smoke" in img_runs,
+            has_image_smoke,
             (
-                "release 'build-image' job must export each platform from the verified OCI tar "
-                "to 'docker load' and run 'just image-smoke'"
+                "release 'build-and-smoke' job must unconditionally export and smoke both "
+                "linux/amd64 and linux/arm64 from the verified OCI tar via 'just image-smoke'"
             ),
         ),
     )
@@ -826,20 +938,14 @@ def _validate_release_workflow_text(text: str) -> list[str]:
     check_job = _as_dict(jobs.get("check"))
     check_steps = _as_step_list(check_job.get("steps")) if check_job is not None else None
     if check_steps is None or not any(
-        isinstance(step.get("run"), str) and str(step.get("run")).strip() == "just check"
+        "if" not in step
+        and isinstance(step.get("run"), str)
+        and str(step.get("run")).strip() == "just check"
         for step in check_steps
     ):
-        errors.append("release 'check' job must run 'just check'")
+        errors.append("release 'check' job must unconditionally run 'just check'")
 
-    dist_job = _as_dict(jobs.get("build-distributions"))
-    dist_steps = _as_step_list(dist_job.get("steps")) if dist_job is not None else None
-    if dist_steps is None or not any(
-        isinstance(step.get("run"), str) and "just wheel-smoke --dist-dir" in str(step.get("run"))
-        for step in dist_steps
-    ):
-        errors.append("release 'build-distributions' job must run 'just wheel-smoke --dist-dir'")
-
-    errors.extend(_validate_build_image_steps(jobs.get("build-image")))
+    errors.extend(_validate_build_and_smoke_steps(jobs.get("build-and-smoke")))
     errors.extend(_validate_publish_job(jobs.get("publish")))
     return errors
 
@@ -931,6 +1037,79 @@ def _release_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
             healthy.replace(
                 "      && github.repository == 'BiscuitBin/transect-firth'\n",
                 "",
+            ),
+        ),
+        (
+            "publish-drop-release-enabled-var",
+            healthy.replace(
+                "      && vars.RELEASE_PUBLISH_ENABLED == 'true'\n",
+                "",
+            ),
+        ),
+        (
+            "verify-drop-release-enabled-var",
+            healthy.replace(
+                "          RELEASE_PUBLISH_ENABLED: ${{ vars.RELEASE_PUBLISH_ENABLED }}\n",
+                "",
+            ),
+        ),
+        (
+            "publish-drop-pre-push-tag-recheck",
+            re.sub(
+                r"      - name: Re-verify tag points to verified commit immediately before "
+                r"GHCR push\n.*?(?=      - name: Push verified multi-arch image to GHCR\n)",
+                "",
+                healthy,
+                count=1,
+                flags=re.DOTALL,
+            ),
+        ),
+        (
+            "publish-drop-ghcr-logout",
+            healthy.replace("          docker logout ghcr.io\n", ""),
+        ),
+        (
+            "upload-artifact-on-dry-run",
+            healthy.replace("        if: needs.verify.outputs.publish == 'true'\n", "", 1),
+        ),
+        (
+            "read-only-job-if-false",
+            healthy.replace(
+                "  check:\n    name: check\n",
+                "  check:\n    name: check\n    if: false\n",
+            ),
+        ),
+        (
+            "check-step-if-false",
+            healthy.replace(
+                "      - name: Run full check\n",
+                "      - name: Run full check\n        if: false\n",
+            ),
+        ),
+        (
+            "wheel-smoke-step-if-false",
+            healthy.replace(
+                "      - name: Smoke-test exact built distributions\n",
+                "      - name: Smoke-test exact built distributions\n        if: false\n",
+            ),
+        ),
+        (
+            "image-smoke-step-if-false",
+            healthy.replace(
+                "      - name: Smoke-test linux/amd64 and linux/arm64 images "
+                "from verified OCI layout\n",
+                (
+                    "      - name: Smoke-test linux/amd64 and linux/arm64 images "
+                    "from verified OCI layout\n"
+                    "        if: false\n"
+                ),
+            ),
+        ),
+        (
+            "image-smoke-drops-arm64",
+            healthy.replace(
+                "          for platform in linux/amd64 linux/arm64; do\n",
+                "          for platform in linux/amd64; do\n",
             ),
         ),
         (
@@ -1059,6 +1238,8 @@ async def test_verify_release_passes_on_valid_tag_push(tmp_path: Path) -> None:
         "refs/tags/v0.1.0",
         "--ref-name",
         "v0.1.0",
+        "--publish-enabled",
+        "true",
         "--commit",
         head_sha,
         "--main-ref",
@@ -1082,6 +1263,40 @@ async def test_verify_release_passes_on_valid_tag_push(tmp_path: Path) -> None:
     expected_notes_sha = hashlib.sha256(notes_file.read_bytes()).hexdigest()
     assert outputs["notes_sha256"] == expected_notes_sha
     assert "Initial release pipeline." in notes_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("enabled_val", ["", "false", "0"])
+async def test_verify_release_refuses_tag_push_when_publish_not_enabled(
+    tmp_path: Path,
+    enabled_val: str,
+) -> None:
+    """Even a valid tag on main fails closed unless RELEASE_PUBLISH_ENABLED is 'true'."""
+    repo, head_sha = await _make_release_repo(
+        tmp_path / f"gate-{enabled_val or 'empty'}",
+        version="0.1.0",
+        create_tag="v0.1.0",
+    )
+    result = await _run_verify(
+        "verify",
+        "--repo-root",
+        str(repo),
+        "--event-name",
+        "push",
+        "--ref-type",
+        "tag",
+        "--ref",
+        "refs/tags/v0.1.0",
+        "--ref-name",
+        "v0.1.0",
+        f"--publish-enabled={enabled_val}",
+        "--commit",
+        head_sha,
+        "--main-ref",
+        "origin/main",
+    )
+    assert result.returncode != 0
+    assert "RELEASE_PUBLISH_ENABLED" in result.stderr
 
 
 @pytest.mark.anyio
@@ -1174,6 +1389,7 @@ async def test_verify_release_refuses_placeholder_v0_0_0_tag_push(tmp_path: Path
         "refs/tags/v0.0.0",
         "--ref-name",
         "v0.0.0",
+        "--publish-enabled=true",
         "--commit",
         head_sha,
         "--main-ref",
@@ -1205,6 +1421,7 @@ async def test_verify_release_fails_when_tagged_commit_is_not_on_main(tmp_path: 
         "refs/tags/v0.1.0",
         "--ref-name",
         "v0.1.0",
+        "--publish-enabled=true",
         "--commit",
         head_sha,
         "--main-ref",
@@ -1233,6 +1450,7 @@ async def test_verify_release_fails_when_tag_disagrees_with_package_version(
         "refs/tags/v0.2.0",
         "--ref-name",
         "v0.2.0",
+        "--publish-enabled=true",
         "--commit",
         head_sha,
         "--main-ref",
@@ -1263,6 +1481,7 @@ async def test_verify_release_fails_on_malformed_version_tag(
         f"refs/tags/{bad_tag}",
         "--ref-name",
         bad_tag,
+        "--publish-enabled=true",
         "--commit",
         head_sha,
         "--main-ref",
@@ -1282,6 +1501,22 @@ async def test_verify_release_fails_on_malformed_version_tag(
             "# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-12-10\n\n### Added\n\n",
         ),
         (
+            "html-comment-only",
+            "# Changelog\n\n## [0.1.0] - 2026-12-10\n\n<!-- TODO -->\n",
+        ),
+        (
+            "multiline-html-comment-only",
+            "# Changelog\n\n## [0.1.0] - 2026-12-10\n\n### Added\n\n<!--\nTODO: fill in\n-->\n",
+        ),
+        (
+            "empty-fenced-code-only",
+            "# Changelog\n\n## [0.1.0] - 2026-12-10\n\n```text\n   \n```\n",
+        ),
+        (
+            "link-definition-only",
+            "# Changelog\n\n## [0.1.0] - 2026-12-10\n\n[docs]: https://example.invalid/docs\n",
+        ),
+        (
             "duplicate-section",
             (
                 "# Changelog\n\n## [0.1.0] - 2026-12-10\n\n- First.\n\n"
@@ -1299,7 +1534,7 @@ async def test_verify_release_fails_on_invalid_or_empty_changelog(
     label: str,
     changelog: str,
 ) -> None:
-    """Guard fails when CHANGELOG.md lacks a single non-empty dated section for the version."""
+    """Guard fails when CHANGELOG.md lacks a single dated section with visible content."""
     repo, head_sha = await _make_release_repo(
         tmp_path / label,
         version="0.1.0",
@@ -1319,12 +1554,40 @@ async def test_verify_release_fails_on_invalid_or_empty_changelog(
         "refs/tags/v0.1.0",
         "--ref-name",
         "v0.1.0",
+        "--publish-enabled=true",
         "--commit",
         head_sha,
         "--main-ref",
         "origin/main",
     )
     assert result.returncode != 0, f"case {label!r} unexpectedly passed"
+    assert "CHANGELOG.md" in result.stderr
+
+
+@pytest.mark.anyio
+async def test_verify_release_branch_dry_run_fails_missing_changelog_above_0_0_0(
+    tmp_path: Path,
+) -> None:
+    """Missing changelog warning is limited to bootstrap 0.0.0; bumped versions fail closed."""
+    repo, head_sha = await _make_release_repo(
+        tmp_path,
+        version="0.1.0",
+        changelog="# Changelog\n\n## [Unreleased]\n\n- Not dated yet.\n",
+        create_tag=None,
+    )
+    result = await _run_verify(
+        "verify",
+        "--repo-root",
+        str(repo),
+        "--event-name=workflow_dispatch",
+        "--ref-type=branch",
+        "--ref=refs/heads/main",
+        "--ref-name=main",
+        "--publish-input=false",
+        f"--commit={head_sha}",
+        "--main-ref=origin/main",
+    )
+    assert result.returncode != 0
     assert "CHANGELOG.md" in result.stderr
 
 
@@ -1675,6 +1938,7 @@ async def test_verify_release_rejects_tag_pointing_to_different_commit(tmp_path:
         "refs/tags/v0.1.0",
         "--ref-name",
         "v0.1.0",
+        "--publish-enabled=true",
         "--commit",
         second_sha,
         "--main-ref",
@@ -1944,6 +2208,7 @@ async def test_verify_changelog_preserves_fenced_code_and_non_version_links(
         "--ref-type=tag",
         "--ref=refs/tags/v0.1.0",
         "--ref-name=v0.1.0",
+        "--publish-enabled=true",
         f"--commit={head_sha}",
         "--main-ref=origin/main",
         f"--write-notes={notes_file}",
@@ -2027,3 +2292,61 @@ async def test_verify_summary_rejects_invalid_metadata_and_publish_ref_mismatch(
     res_wheel = await _run_verify(*bad_wheel)
     assert res_wheel.returncode != 0
     assert "--wheel-name" in res_wheel.stderr
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("arch", "desc_variant", "cfg_variant", "expect_ok"),
+    [
+        ("arm64", "v8", "v8", True),
+        ("arm64", "v8", None, True),
+        ("arm64", "v7", None, False),
+        ("amd64", "v3", None, False),
+        ("amd64", None, "v3", False),
+    ],
+)
+async def test_verify_oci_image_validates_descriptor_and_config_cpu_variants(
+    tmp_path: Path,
+    arch: str,
+    desc_variant: str | None,
+    cfg_variant: str | None,
+    *,
+    expect_ok: bool,
+) -> None:
+    """`verify_release.py oci-image` accepts baseline variants and rejects non-baseline ones."""
+    oci_dir = tmp_path / f"oci-{arch}-{desc_variant}-{cfg_variant}"
+    _build_oci_layout(oci_dir)
+    blobs = oci_dir / "blobs" / "sha256"
+
+    def _put_blob(obj: object) -> tuple[str, int]:
+        raw = json.dumps(obj).encode("utf-8")
+        hex_digest = hashlib.sha256(raw).hexdigest()
+        (blobs / hex_digest).write_bytes(raw)
+        return f"sha256:{hex_digest}", len(raw)
+
+    index = json.loads((oci_dir / "index.json").read_text(encoding="utf-8"))
+    outer = json.loads(
+        (blobs / index["manifests"][0]["digest"].removeprefix("sha256:")).read_text("utf-8"),
+    )
+    entry = next(m for m in outer["manifests"] if m["platform"]["architecture"] == arch)
+    if desc_variant is not None:
+        entry["platform"]["variant"] = desc_variant
+    if cfg_variant is not None:
+        manifest = json.loads(
+            (blobs / entry["digest"].removeprefix("sha256:")).read_text("utf-8"),
+        )
+        cfg = json.loads(
+            (blobs / manifest["config"]["digest"].removeprefix("sha256:")).read_text("utf-8"),
+        )
+        cfg["variant"] = cfg_variant
+        manifest["config"]["digest"], manifest["config"]["size"] = _put_blob(cfg)
+        entry["digest"], entry["size"] = _put_blob(manifest)
+    index["manifests"][0]["digest"], index["manifests"][0]["size"] = _put_blob(outer)
+    (oci_dir / "index.json").write_text(json.dumps(index), encoding="utf-8")
+
+    res = await _run_verify("oci-image", "--oci-dir", str(oci_dir))
+    if expect_ok:
+        assert res.returncode == 0, res.stdout + res.stderr
+    else:
+        assert res.returncode != 0
+        assert "unsupported CPU variant" in res.stderr
