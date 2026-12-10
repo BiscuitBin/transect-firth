@@ -307,7 +307,9 @@ def test_package_metadata_license_and_python_versions() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["authors"] == [{"name": author}]
     assert pyproject["project"]["dependencies"] == []
-    assert pyproject["tool"]["uv"]["required-version"] == "==0.13.13"
+    required_uv = pyproject["tool"]["uv"]["required-version"]
+    assert isinstance(required_uv, str)
+    assert re.fullmatch(r"==\d+\.\d+\.\d+", required_uv), required_uv
 
     ruff_cfg = tomllib.loads((REPO_ROOT / "ruff.toml").read_text(encoding="utf-8"))
     notice_rgx = ruff_cfg["lint"]["flake8-copyright"]["notice-rgx"]

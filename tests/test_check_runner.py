@@ -8,6 +8,7 @@ import shlex
 import shutil
 import stat
 import sys
+import tomllib
 from pathlib import Path
 
 import anyio
@@ -895,8 +896,24 @@ async def test_check_recipe_blocks_pth_and_sitecustomize_before_baseline(tmp_pat
     assert await anyio.Path(sitecustomize_leak).exists()
 
 
+def _pinned_uv_version() -> str:
+    """Return the exact `uv` version pinned under `[tool.uv] required-version`.
+
+    Returns:
+        Semver string stripped of its leading `==`.
+    """
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    required_uv = pyproject["tool"]["uv"]["required-version"]
+    assert isinstance(required_uv, str)
+    assert required_uv.startswith("==")
+    return required_uv.removeprefix("==").strip()
+
+
 async def test_uv_version_pin_holds_under_uv_no_config_and_config_file(tmp_path: Path) -> None:
     """`UV_NO_CONFIG=1` and `UV_CONFIG_FILE` cannot bypass the repository's `uv` version pin."""
+    expected_uv = _pinned_uv_version()
+    assert expected_uv != "0.13.6"
+
     fake_bin = tmp_path / "fake-bin"
     await anyio.Path(fake_bin).mkdir()
     fake_uv = fake_bin / "uv"
@@ -907,14 +924,13 @@ async def test_uv_version_pin_holds_under_uv_no_config_and_config_file(tmp_path:
     )
     fake_uv.chmod(0o755)
 
-    empty_config = tmp_path / "empty-uv.toml"
-    await anyio.Path(empty_config).write_text("", encoding="utf-8")
+    await anyio.Path(tmp_path / "empty-uv.toml").write_text("", encoding="utf-8")
 
     bypass_env = isolated_git_env(
         {
             "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
             "UV_NO_CONFIG": "1",
-            "UV_CONFIG_FILE": str(empty_config),
+            "UV_CONFIG_FILE": str(tmp_path / "empty-uv.toml"),
         },
         strip_virtual_env=True,
     )
@@ -929,7 +945,7 @@ async def test_uv_version_pin_holds_under_uv_no_config_and_config_file(tmp_path:
     )
     helper_err = helper_proc.stderr.decode("utf-8", errors="replace")
     assert helper_proc.returncode != 0
-    assert "0.13.13" in helper_err
+    assert expected_uv in helper_err
     assert "0.13.6" in helper_err
 
     repo = await _init_repo(tmp_path / "repo")
@@ -951,7 +967,7 @@ async def test_uv_version_pin_holds_under_uv_no_config_and_config_file(tmp_path:
     )
     init_err = init_proc.stderr.decode("utf-8", errors="replace")
     assert init_proc.returncode != 0
-    assert "0.13.13" in init_err
+    assert expected_uv in init_err
     assert "0.13.6" in init_err
 
     just_check_proc = await anyio.run_process(
@@ -962,7 +978,7 @@ async def test_uv_version_pin_holds_under_uv_no_config_and_config_file(tmp_path:
     )
     just_check_err = just_check_proc.stderr.decode("utf-8", errors="replace")
     assert just_check_proc.returncode != 0
-    assert "0.13.13" in just_check_err
+    assert expected_uv in just_check_err
     assert "0.13.6" in just_check_err
 
     noop_just = _make_fake_just(tmp_path, "import sys; sys.exit(0)\n")
@@ -974,7 +990,7 @@ async def test_uv_version_pin_holds_under_uv_no_config_and_config_file(tmp_path:
     )
     direct_err = direct_proc.stderr.decode("utf-8", errors="replace")
     assert direct_proc.returncode != 0
-    assert "0.13.13" in direct_err
+    assert expected_uv in direct_err
     assert "0.13.6" in direct_err
 
 

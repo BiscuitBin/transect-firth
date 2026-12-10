@@ -1013,11 +1013,11 @@ def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
         ),
         (
             "hex-escaped-uses-scalar",
-            healthy.replace(
-                "        uses: actions/checkout@"
-                "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n",
-                '        uses: "actions/checkout\\x40v7" # v7.0.1\n',
-                1,
+            re.sub(
+                r"(?m)^(\s*uses:\s*)actions/checkout@[0-9a-f]{40}\s+#\s*v\d+(?:\.\d+)*\n",
+                r'\g<1>"actions/checkout\\x40v7" # v7.0.1\n',
+                healthy,
+                count=1,
             ),
         ),
         (
@@ -1251,10 +1251,11 @@ def _setup_action_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
         ),
         (
             "run-expr-injection-in-block-comment",
-            healthy.replace(
-                "        uv tool install rust-just==1.59.0\n",
-                "        # ${{ inputs.python-version }}\n"
-                "        uv tool install rust-just==1.59.0\n",
+            re.sub(
+                r"(?m)^(\s*)(uv tool install rust-just==\d+\.\d+\.\d+\n)",
+                r"\g<1># ${{ inputs.python-version }}\n\g<1>\g<2>",
+                healthy,
+                count=1,
             ),
         ),
     )
@@ -1290,7 +1291,7 @@ def test_yaml_loader_handles_block_indentation_escapes_and_duplicate_keys() -> N
 
 
 def test_ci_workflow_allows_simulated_renovate_pin_bump() -> None:
-    """Valid Renovate action SHA/tag bumps still pass while unpinned refs fail."""
+    """Valid Renovate action SHA/tag bumps still pass while unpinned refs and mutations fail."""
     healthy = CI_WORKFLOW.read_text(encoding="utf-8")
     bumped = _bump_external_action_pins(healthy)
     assert bumped != healthy
@@ -1299,6 +1300,12 @@ def test_ci_workflow_allows_simulated_renovate_pin_bump() -> None:
     unpinned = _unpin_external_action(bumped, "actions/checkout")
     assert unpinned != bumped
     assert _validate_ci_workflow_text(unpinned)
+
+    for label, mutated in _ci_workflow_mutations(bumped):
+        assert mutated != bumped, f"mutation {label!r} did not alter bumped workflow"
+        assert _validate_ci_workflow_text(mutated), (
+            f"mutation {label!r} escaped validation after Renovate bump"
+        )
 
 
 def test_ci_workflow_allows_future_jobs_and_enforces_checkout_safety() -> None:
@@ -1397,7 +1404,7 @@ def test_setup_action_validator_catches_regressions() -> None:
 
 
 def test_setup_action_allows_simulated_renovate_pin_bump() -> None:
-    """Valid Renovate pin bumps in setup/action.yml pass and unpinned actions still fail."""
+    """Valid Renovate pin bumps in setup/action.yml pass while unpinned refs and mutations fail."""
     healthy = SETUP_ACTION.read_text(encoding="utf-8")
     bumped = _bump_external_action_pins(healthy)
     bumped = re.sub(r"(version:\s*['\"])\d+\.\d+\.\d+(['\"])", r"\g<1>99.0.0\g<2>", bumped)
@@ -1410,6 +1417,12 @@ def test_setup_action_allows_simulated_renovate_pin_bump() -> None:
         unpinned = _unpin_external_action(bumped, repo)
         assert unpinned != bumped
         assert _validate_setup_action_text(unpinned)
+
+    for label, mutated in _setup_action_mutations(bumped):
+        assert mutated != bumped, f"mutation {label!r} did not alter bumped setup action"
+        assert _validate_setup_action_text(mutated), (
+            f"mutation {label!r} escaped validation after Renovate bump"
+        )
 
 
 def test_justfile_preserves_ci_and_python_override_env_vars() -> None:
