@@ -116,7 +116,10 @@ coverage:
     tmp_base=${TMPDIR:-/tmp}
     tmpdir=$(mktemp -d "${tmp_base%/}/transect-firth-coverage.XXXXXX")
     trap 'rm -rf "$tmpdir"' EXIT
-    unset COVERAGE_FILE COVERAGE_RCFILE COVERAGE_PROCESS_START COVERAGE_PROCESS_CONFIG
+    for var in $(env | awk -F= '/^COVERAGE_[A-Za-z0-9_]+=/ { print $1 }'); do
+        unset "$var"
+    done
+    unset COVERAGE_FILE COVERAGE_RCFILE COVERAGE_PROCESS_START COVERAGE_PROCESS_CONFIG COVERAGE_FORCE_CONFIG
     export COVERAGE_FILE="$tmpdir/.coverage"
     uv run --frozen coverage erase --rcfile="$rcfile"
     uv run --frozen coverage run --rcfile="$rcfile" -m pytest

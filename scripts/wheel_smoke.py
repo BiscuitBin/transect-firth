@@ -13,9 +13,11 @@ import importlib.abc
 import importlib.metadata
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 from dataclasses import dataclass
@@ -49,7 +51,7 @@ ALLOWED_SDIST_TOP_LEVEL: frozenset[str] = frozenset(
         "tests",
     }
 )
-FORBIDDEN_SDIST_PARTS: frozenset[str] = frozenset(
+FORBIDDEN_DIST_PARTS: frozenset[str] = frozenset(
     {
         ".scratch",
         "ai_tmp",
@@ -70,6 +72,8 @@ FORBIDDEN_SDIST_PARTS: frozenset[str] = frozenset(
         "compose.yml",
         "docker-compose.yaml",
         "docker-compose.yml",
+        ".hadolint.yaml",
+        ".hadolint.yml",
     }
 )
 REQUIRED_PACKAGE_FILES: frozenset[str] = frozenset(
@@ -93,6 +97,7 @@ DEV_ONLY_MODULES: tuple[str, ...] = (
 STRIPPED_ENV_VARS: frozenset[str] = frozenset(
     {
         "VIRTUAL_ENV",
+        "__PYVENV_LAUNCHER__",
         "UV_PROJECT_ENVIRONMENT",
         "UV_PROJECT",
         "UV_WORKING_DIR",
@@ -105,16 +110,9 @@ STRIPPED_ENV_VARS: frozenset[str] = frozenset(
         "UV_SYSTEM_PYTHON",
         "UV_NO_CONFIG",
         "UV_CONFIG_FILE",
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "PYTHONSTARTUP",
-        "PYTHONUSERBASE",
-        "COVERAGE_FILE",
-        "COVERAGE_RCFILE",
-        "COVERAGE_PROCESS_START",
-        "COVERAGE_PROCESS_CONFIG",
     }
 )
+_EXECUTABLE_PTH_LINE_RE = re.compile(r"^\s*import(?:\s|$)")
 STDLIB_ROOTS: frozenset[str] = frozenset(sys.stdlib_module_names) | frozenset(
     sys.builtin_module_names
 )
@@ -161,21 +159,25 @@ def _fail(message: str) -> int:
 
 def _base_python() -> str:
     """Return the base Python interpreter matching the active environment."""
-    resolved = Path(sys.executable).resolve()
-    prefix = Path(sys.prefix).resolve()
-    if not resolved.is_relative_to(prefix):
-        return str(resolved)
     candidate = (
         Path(sys.base_prefix) / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
     )
     if candidate.is_file():
-        return str(candidate)
+        return str(candidate.resolve())
+    resolved = Path(sys.executable).resolve()
+    prefix = Path(sys.prefix).resolve()
+    if resolved.is_file() and not resolved.is_relative_to(prefix):
+        return str(resolved)
     return f"{sys.version_info.major}.{sys.version_info.minor}"
 
 
 def _clean_env(*, extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Return an offline subprocess environment free of ambient path overrides."""
-    env = {k: v for k, v in os.environ.items() if k not in STRIPPED_ENV_VARS}
+    """Return an offline subprocess environment free of ambient Python, venv, and coverage vars."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in STRIPPED_ENV_VARS and not k.startswith(("PYTHON", "COVERAGE_"))
+    }
     env["UV_OFFLINE"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONSAFEPATH"] = "1"
@@ -205,13 +207,23 @@ def _format_cmd_failure(label: str, proc: subprocess.CompletedProcess[str]) -> s
     return f"{label} failed (exit {proc.returncode}): {detail}"
 
 
-def _is_forbidden_sdist_part(part: str) -> bool:
-    """Return whether a single path component is disallowed in the source distribution."""
+def _is_forbidden_dist_part(part: str) -> bool:
+    """Return whether a single path component is disallowed in sdist or wheel contents."""
     return (
-        part in FORBIDDEN_SDIST_PARTS
+        part in FORBIDDEN_DIST_PARTS
         or part == ".coverage"
-        or part.startswith((".coverage.", "Dockerfile.", "Containerfile."))
+        or part.startswith(
+            (
+                ".coverage.",
+                "Dockerfile.",
+                "Dockerfile-",
+                "Containerfile.",
+                "Containerfile-",
+                "docker-bake.",
+            )
+        )
         or part.endswith((".Dockerfile", ".Containerfile"))
+        or (part.startswith(("compose.", "docker-compose.")) and part.endswith((".yaml", ".yml")))
     )
 
 
@@ -242,34 +254,42 @@ def _read_sdist_members(sdist_path: Path) -> tuple[set[str], set[str]]:
     prefixes: set[str] = set()
     rel_paths: set[str] = set()
     for member in members:
-        if member.issym() or member.islnk():
-            msg = f"sdist contains link entry: {member.name!r}"
+        if not (member.isfile() or member.isdir()):
+            msg = f"sdist contains non-regular entry: {member.name!r}"
             raise _SmokeError(msg)
         raw = member.name.strip("/")
-        if not raw:
+        if not raw or raw == ".":
             continue
         parts = Path(raw).parts
         if member.name.startswith("/") or ".." in parts:
             msg = f"sdist contains unsafe path: {member.name!r}"
             raise _SmokeError(msg)
+        if not parts:
+            continue
         prefixes.add(parts[0])
         if len(parts) > 1:
             rel_paths.add("/".join(parts[1:]))
     return prefixes, rel_paths
 
 
-def _validate_sdist(sdist_path: Path) -> None:
+def _validate_sdist(sdist_path: Path, *, expected_version: str | None = None) -> None:
     """Validate that the sdist archive contains required files and omits forbidden ones.
 
     Raises:
         _SmokeError: If the sdist prefix, required files, or allowlist checks fail.
     """
     prefixes, rel_paths = _read_sdist_members(sdist_path)
-    if len(prefixes) != 1 or not next(iter(prefixes)).startswith("transect_firth-"):
-        msg = (
-            "sdist top-level directory must be 'transect_firth-<version>', "
-            f"found: {sorted(prefixes)}"
-        )
+    expected_prefix = (
+        f"transect_firth-{expected_version}" if expected_version is not None else "transect_firth-"
+    )
+    prefix = next(iter(prefixes)) if len(prefixes) == 1 else ""
+    prefix_ok = (
+        prefix == expected_prefix
+        if expected_version is not None
+        else prefix.startswith(expected_prefix) and len(prefix) > len(expected_prefix)
+    )
+    if len(prefixes) != 1 or not prefix_ok:
+        msg = f"sdist top-level directory must be {expected_prefix!r}, found: {sorted(prefixes)}"
         raise _SmokeError(msg)
 
     missing = sorted(REQUIRED_SDIST_FILES - rel_paths)
@@ -283,7 +303,7 @@ def _validate_sdist(sdist_path: Path) -> None:
         parts = Path(rel).parts
         if parts[0] not in ALLOWED_SDIST_TOP_LEVEL:
             unexpected.append(rel)
-        if any(_is_forbidden_sdist_part(part) for part in parts) or rel.endswith((".pyc", ".pyo")):
+        if any(_is_forbidden_dist_part(part) for part in parts) or rel.endswith((".pyc", ".pyo")):
             forbidden.append(rel)
 
     if forbidden:
@@ -292,6 +312,48 @@ def _validate_sdist(sdist_path: Path) -> None:
     if unexpected:
         msg = f"sdist contains unexpected files outside allowlist: {unexpected}"
         raise _SmokeError(msg)
+
+
+def _venv_site_dirs(venv_dir: Path) -> tuple[Path, ...]:
+    """Return deduplicated `purelib`/`platlib` paths verified to live inside `venv_dir`.
+
+    Returns:
+        Tuple of existing site-packages directories inside `venv_dir`.
+
+    Raises:
+        _SmokeError: If no site-packages directory is found inside `venv_dir`.
+    """
+    venv_resolved = venv_dir.resolve()
+    site_dirs: list[Path] = []
+    for scheme_key in ("purelib", "platlib"):
+        raw = sysconfig.get_path(scheme_key)
+        if not raw:
+            continue
+        candidate = Path(raw).resolve()
+        if candidate.is_relative_to(venv_resolved) and candidate.is_dir():
+            site_dirs.append(candidate)
+    unique = tuple(dict.fromkeys(site_dirs))
+    if not unique:
+        msg = f"could not locate site-packages inside clean venv {venv_resolved}"
+        raise _SmokeError(msg)
+    return unique
+
+
+def _activate_isolated_venv_site_paths(venv_dir: Path) -> tuple[Path, ...]:
+    """Under `python -I -S`, attach only the clean venv's site-packages to `sys.path`.
+
+    Returns:
+        Tuple of attached site-packages directories inside `venv_dir`.
+    """
+    site_dirs = _venv_site_dirs(venv_dir)
+    sys.path = [
+        entry
+        for entry in sys.path
+        if not ({"site-packages", "dist-packages"} & set(Path(entry).parts))
+    ]
+    for site_dir in site_dirs:
+        sys.path.append(str(site_dir))
+    return site_dirs
 
 
 def _check_sys_path_isolated(repo_root: Path) -> None:
@@ -332,17 +394,40 @@ def _check_package_location(package_file: str | None, venv_dir: Path, repo_root:
 
 
 def _check_no_repo_pth(venv_dir: Path, repo_root: Path) -> None:
-    """Ensure no .pth file in the clean venv points back into the repository.
+    """Ensure no `.pth` file in the clean venv references `repo_root` or executes startup code.
 
     Raises:
-        _SmokeError: If any `.pth` file under `venv_dir` references `repo_root`.
+        _SmokeError: If any `.pth` file under `venv_dir` references `repo_root`, points outside
+            `venv_dir`, or contains executable `import` startup directives.
     """
-    repo_paths = {str(repo_root), str(repo_root.resolve())}
-    for pth in venv_dir.rglob("*.pth"):
+    repo_resolved = repo_root.resolve()
+    venv_resolved = venv_dir.resolve()
+    repo_paths = {str(repo_root), str(repo_resolved)}
+    for pth in sorted(venv_dir.rglob("*.pth")):
         content = pth.read_text(encoding="utf-8", errors="replace")
         if any(target in content for target in repo_paths):
             msg = f"clean venv .pth file {pth} references repository root {repo_root}"
             raise _SmokeError(msg)
+        for line_no, raw_line in enumerate(content.splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if _EXECUTABLE_PTH_LINE_RE.match(raw_line):
+                msg = (
+                    f"clean venv .pth file {pth}:{line_no} contains executable startup hook: "
+                    f"{stripped!r}"
+                )
+                raise _SmokeError(msg)
+            target_path = (pth.parent / stripped).resolve()
+            if target_path == repo_resolved or target_path.is_relative_to(repo_resolved):
+                msg = f"clean venv .pth file {pth}:{line_no} resolves inside repository root"
+                raise _SmokeError(msg)
+            if not target_path.is_relative_to(venv_resolved):
+                msg = (
+                    f"clean venv .pth file {pth}:{line_no} points outside clean venv: "
+                    f"{target_path}"
+                )
+                raise _SmokeError(msg)
 
 
 def _check_no_dev_modules() -> None:
@@ -357,9 +442,11 @@ def _check_no_dev_modules() -> None:
         raise _SmokeError(msg)
 
 
-def _find_non_stdlib_loaded_modules(repo_root: Path) -> list[str]:
+def _find_non_stdlib_loaded_modules(repo_root: Path, venv_dir: Path) -> list[str]:
     """Return loaded module names outside the standard library and `transect_firth`."""
     repo_resolved = repo_root.resolve()
+    venv_resolved = venv_dir.resolve()
+    base_prefix_resolved = Path(sys.base_prefix).resolve()
     allowed_roots = {"transect_firth", "__main__"}
     non_stdlib: list[str] = []
     for name, mod in sorted(sys.modules.items()):
@@ -367,17 +454,28 @@ def _find_non_stdlib_loaded_modules(repo_root: Path) -> list[str]:
         if top in allowed_roots:
             continue
         mod_file = getattr(mod, "__file__", None)
-        file_bad = False
-        if isinstance(mod_file, str):
-            mod_path = Path(mod_file).resolve()
-            file_bad = "site-packages" in mod_path.parts or mod_path.is_relative_to(repo_resolved)
+        mod_path = Path(mod_file).resolve() if isinstance(mod_file, str) else None
+        file_bad = mod_path is not None and (
+            "site-packages" in mod_path.parts
+            or "dist-packages" in mod_path.parts
+            or mod_path.is_relative_to(repo_resolved)
+            or mod_path.is_relative_to(venv_resolved)
+        )
         mod_paths = getattr(mod, "__path__", None)
         path_bad = mod_paths is not None and any(
             "site-packages" in Path(entry).resolve().parts
+            or "dist-packages" in Path(entry).resolve().parts
             or Path(entry).resolve().is_relative_to(repo_resolved)
+            or Path(entry).resolve().is_relative_to(venv_resolved)
             for entry in mod_paths
         )
-        if top not in STDLIB_ROOTS or file_bad or path_bad:
+        is_stdlib_sysconfigdata = (
+            top == name
+            and name.startswith("_sysconfigdata_")
+            and mod_path is not None
+            and mod_path.is_relative_to(base_prefix_resolved)
+        )
+        if (top not in STDLIB_ROOTS and not is_stdlib_sysconfigdata) or file_bad or path_bad:
             non_stdlib.append(name)
     return non_stdlib
 
@@ -385,11 +483,11 @@ def _find_non_stdlib_loaded_modules(repo_root: Path) -> list[str]:
 def _classify_installed_files(
     version: str,
     expected_script: Path,
-) -> tuple[bool, bool, set[str], list[str]]:
-    """Partition installed distribution files into script, license, package, and stray entries.
+) -> tuple[bool, bool, set[str], list[str], set[Path]]:
+    """Partition installed distribution files into script, license, package, stray, and resolved.
 
     Returns:
-        Tuple of `(script_found, license_found, package_files, stray_files)`.
+        Tuple of `(script_found, license_found, package_files, stray_files, recorded_paths)`.
 
     Raises:
         _SmokeError: If no installed files are recorded for `transect-firth`.
@@ -404,10 +502,13 @@ def _classify_installed_files(
     license_found = False
     package_files: set[str] = set()
     stray_files: list[str] = []
+    recorded_paths: set[Path] = set()
 
     for entry in recorded:
         posix = entry.as_posix()
-        if Path(str(entry.locate())).resolve() == expected_script:
+        located = Path(str(entry.locate())).resolve()
+        recorded_paths.add(located)
+        if located == expected_script:
             script_found = True
         elif posix.startswith(dist_info):
             if posix == f"{dist_info}licenses/LICENSE":
@@ -417,18 +518,42 @@ def _classify_installed_files(
         else:
             stray_files.append(posix)
 
-    return script_found, license_found, package_files, stray_files
+    return script_found, license_found, package_files, stray_files, recorded_paths
 
 
-def _check_installed_files(version: str) -> None:
+def _check_no_unrecorded_site_files(
+    site_dirs: tuple[Path, ...], recorded_paths: set[Path]
+) -> None:
+    """When the package has no runtime dependencies, reject unrecorded files in `site-packages`.
+
+    Raises:
+        _SmokeError: If any unrecorded file (such as a rogue `.pth` or stdlib shadow) exists in
+            `site-packages`.
+    """
+    unrecorded: list[str] = []
+    for site_dir in site_dirs:
+        for path in sorted(site_dir.rglob("*")):
+            if not path.is_file() and not path.is_symlink():
+                continue
+            rel = path.relative_to(site_dir)
+            if "__pycache__" in rel.parts or path.suffix in {".pyc", ".pyo"}:
+                continue
+            if path.resolve() not in recorded_paths:
+                unrecorded.append(rel.as_posix())
+    if unrecorded:
+        msg = f"clean venv site-packages contains unrecorded files: {unrecorded}"
+        raise _SmokeError(msg)
+
+
+def _check_installed_files(version: str, site_dirs: tuple[Path, ...]) -> None:
     """Verify the wheel installed the package files, license, and console script only.
 
     Raises:
-        _SmokeError: If required files are missing or unexpected/fixture files were installed.
+        _SmokeError: If required files are missing or unexpected/forbidden files were installed.
     """
     expected_script = (Path(sys.executable).parent / "transect-firth").resolve()
-    script_found, license_found, package_files, stray_files = _classify_installed_files(
-        version, expected_script
+    script_found, license_found, package_files, stray_files, recorded_paths = (
+        _classify_installed_files(version, expected_script)
     )
     if not script_found:
         msg = f"console script {expected_script} is not recorded in distribution files"
@@ -440,13 +565,19 @@ def _check_installed_files(version: str) -> None:
     if missing_pkg:
         msg = f"wheel is missing required package files: {missing_pkg}"
         raise _SmokeError(msg)
-    fixture_files = sorted(path for path in package_files if "fixtures" in Path(path).parts)
-    if fixture_files:
-        msg = f"wheel installed forbidden fixture files: {fixture_files}"
+    forbidden_pkg = sorted(
+        path
+        for path in package_files
+        if any(_is_forbidden_dist_part(part) for part in Path(path).parts)
+        or path.endswith((".pyc", ".pyo"))
+    )
+    if forbidden_pkg:
+        msg = f"wheel installed forbidden files inside transect_firth/: {forbidden_pkg}"
         raise _SmokeError(msg)
     if stray_files:
         msg = f"wheel installed unexpected files outside transect_firth/: {sorted(stray_files)}"
         raise _SmokeError(msg)
+    _check_no_unrecorded_site_files(site_dirs, recorded_paths)
 
 
 def _check_installed_metadata() -> None:
@@ -483,7 +614,7 @@ def _check_installed_metadata() -> None:
 
 
 def _run_api_checks(venv_dir: Path, repo_root: Path) -> str:
-    """Run clean-environment API assertions and verify stdlib-only imports.
+    """Run clean-environment API assertions under `python -I -S` with stdlib-only checks.
 
     Returns:
         Installed `transect-firth` distribution version string.
@@ -492,8 +623,13 @@ def _run_api_checks(venv_dir: Path, repo_root: Path) -> str:
         _SmokeError: If importing `transect_firth` fails, loads non-stdlib modules, or violates
             metadata/packaging invariants.
     """
-    _check_sys_path_isolated(repo_root)
+    if "site" in sys.modules or "sitecustomize" in sys.modules:
+        msg = "API probe expected `python -I -S` with site/sitecustomize disabled"
+        raise _SmokeError(msg)
+
     _check_no_repo_pth(venv_dir, repo_root)
+    site_dirs = _activate_isolated_venv_site_paths(venv_dir)
+    _check_sys_path_isolated(repo_root)
     _check_no_dev_modules()
 
     recorder = _NonStdlibImportRecorder()
@@ -512,9 +648,12 @@ def _run_api_checks(venv_dir: Path, repo_root: Path) -> str:
         msg = f"import transect_firth attempted non-stdlib imports: {sorted(set(recorder.seen))}"
         raise _SmokeError(msg)
 
-    non_stdlib_loaded = _find_non_stdlib_loaded_modules(repo_root)
+    non_stdlib_loaded = _find_non_stdlib_loaded_modules(repo_root, venv_dir)
     if non_stdlib_loaded:
         msg = f"import transect_firth loaded non-stdlib modules: {non_stdlib_loaded}"
+        raise _SmokeError(msg)
+    if "site" in sys.modules:
+        msg = "import transect_firth unexpectedly imported site"
         raise _SmokeError(msg)
     if "transect_firth.cli" in sys.modules:
         msg = "import transect_firth eagerly loaded transect_firth.cli"
@@ -523,18 +662,18 @@ def _run_api_checks(venv_dir: Path, repo_root: Path) -> str:
     _check_package_location(transect_firth.__file__, venv_dir, repo_root)
 
     expected_version = importlib.metadata.version("transect-firth")
-    if not expected_version or transect_firth.__version__ != expected_version:
+    actual_version = getattr(transect_firth, "__version__", None)
+    if not expected_version or actual_version != expected_version:
         msg = (
-            f"transect_firth.__version__ is {transect_firth.__version__!r}, "
-            f"metadata says {expected_version!r}"
+            f"transect_firth.__version__ is {actual_version!r}, metadata says {expected_version!r}"
         )
         raise _SmokeError(msg)
     if getattr(transect_firth, "__all__", None) != ["__version__"]:
         msg = f"transect_firth.__all__ is {getattr(transect_firth, '__all__', None)!r}"
         raise _SmokeError(msg)
 
-    _check_installed_files(expected_version)
     _check_installed_metadata()
+    _check_installed_files(expected_version, site_dirs)
     return expected_version
 
 
@@ -662,6 +801,19 @@ def _resolve_single_artifact(directory: Path, pattern: str, kind: str) -> Path:
     return matches[0]
 
 
+def _wheel_version_from_filename(wheel_path: Path) -> str | None:
+    """Extract the PEP 427 version segment from a wheel filename when well-formed.
+
+    Returns:
+        Version segment string if `wheel_path` matches `transect_firth-<version>-...`, else None.
+    """
+    parts = wheel_path.stem.split("-")
+    min_wheel_parts = 5
+    if len(parts) < min_wheel_parts or parts[0] != "transect_firth":
+        return None
+    return parts[1]
+
+
 def _resolve_artifacts(
     args: argparse.Namespace,
     ctx: _SmokeContext,
@@ -728,10 +880,11 @@ def _run_probe_step(
         Exit status code of the isolated probe process.
     """
     venv_python = venv_dir / "bin" / "python"
+    python_flags = ["-I", "-S"] if probe == "api" else ["-I"]
     proc = _run(
         [
             str(venv_python),
-            "-I",
+            *python_flags,
             str(Path(__file__).resolve()),
             "--probe",
             probe,
@@ -887,7 +1040,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             wheel_path, sdist_path = _resolve_artifacts(args, ctx)
             if sdist_path is not None:
-                _validate_sdist(sdist_path)
+                _validate_sdist(
+                    sdist_path,
+                    expected_version=_wheel_version_from_filename(wheel_path),
+                )
                 sys.stdout.write(f"wheel_smoke sdist: {sdist_path.name} passed contents check\n")
         except _SmokeError as exc:
             return _fail(str(exc))

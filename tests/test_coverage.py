@@ -23,6 +23,7 @@ INIT_SOURCE = SRC_DIR / "__init__.py"
 MAIN_SOURCE = SRC_DIR / "__main__.py"
 CLI_SOURCE = SRC_DIR / "cli.py"
 EXPECTED_FLOOR = 95
+EXPECTED_PRECISION = 2
 EXPECTED_EXCLUDE_COUNT = 4
 COVERAGE_FLOOR_EXIT_CODE = 2
 MIN_PARALLEL_FILES_WITH_SUBPROCESSES = 3
@@ -95,16 +96,12 @@ def _clean_coverage_env(
     """
     env = isolated_git_env(strip_virtual_env=True)
     for key in (
-        "COVERAGE_FILE",
-        "COVERAGE_RCFILE",
-        "COVERAGE_PROCESS_START",
-        "COVERAGE_PROCESS_CONFIG",
         "UV_PROJECT_ENVIRONMENT",
         "PYTHONPATH",
         "PYTHONSTARTUP",
     ):
         env.pop(key, None)
-    for key in [k for k in env if k.startswith("PYTEST_")]:
+    for key in [k for k in env if k.startswith(("PYTEST_", "COVERAGE_"))]:
         env.pop(key, None)
     env["COVERAGE_FILE"] = str(coverage_file)
     if extra:
@@ -366,6 +363,7 @@ def test_coverage_floor_is_95_and_configured_in_one_place() -> None:
     assert parser.get("run", "source_pkgs").strip() == "transect_firth"
     assert "subprocess" in parser.get("run", "patch").split()
     assert parser.getboolean("report", "show_missing") is True
+    assert parser.getint("report", "precision") == EXPECTED_PRECISION
     assert "fail_under" not in parser["report"]
 
     coveragerc_text = COVERAGERC.read_text(encoding="utf-8")
@@ -380,7 +378,12 @@ def test_coverage_floor_is_95_and_configured_in_one_place() -> None:
     assert floor_matches == [str(EXPECTED_FLOOR)], floor_matches
     assert '--fail-under "{{coverage_floor}}"' in justfile_text
     assert not re.search(r"--fail-under[=\s]+\d+", justfile_text)
-    for var in ("COVERAGE_FILE", "COVERAGE_RCFILE", "COVERAGE_PROCESS_START"):
+    for var in (
+        "COVERAGE_FILE",
+        "COVERAGE_RCFILE",
+        "COVERAGE_PROCESS_START",
+        "COVERAGE_FORCE_CONFIG",
+    ):
         assert var in justfile_text
     for subcmd in ("erase", "run", "combine", "report"):
         assert re.search(rf"coverage {subcmd}\b[^\n]*--rcfile=", justfile_text), (
@@ -435,6 +438,9 @@ async def test_coverage_excludes_only_four_patterns_and_rejects_pragmas(tmp_path
             "\n"
             'if __name__ == "__main__":\n'
             "    print(identity(1))\n"
+            "\n"
+            "if __name__ == '__main__':\n"
+            "    print(identity('single'))\n"
         ),
         "from allowed_pkg.mod import identity\nassert identity(1) == 1\n",
     )
@@ -678,16 +684,34 @@ async def test_just_coverage_recipe_enforces_floor_despite_conflicting_coverage_
         encoding="utf-8",
     )
 
+    force_rc = tmp_path / "force.coveragerc"
+    force_rc.write_text(
+        "[run]\n"
+        "branch = True\n"
+        "source_pkgs = transect_firth\n"
+        "parallel = True\n"
+        "\n"
+        "[report]\n"
+        "exclude_lines =\n"
+        "  .*\n",
+        encoding="utf-8",
+    )
+    leaked_debug = repo / "leaked_coverage_debug.log"
+
     stale_repo_cov = repo / ".coverage"
     stale_repo_cov.write_bytes(b"stale-root-coverage-data")
     before_repo_cov = _snapshot_coverage_files(repo)
 
     just_env = sync_env.copy()
     just_env["COVERAGE_RCFILE"] = str(weak_rc)
+    just_env["COVERAGE_FORCE_CONFIG"] = str(force_rc)
+    just_env["COVERAGE_DEBUG"] = "config"
+    just_env["COVERAGE_DEBUG_FILE"] = str(leaked_debug)
     just_env["COVERAGE_FILE"] = str(tmp_path / "hijacked.coverage")
     cov_res = await _run_proc([_just_bin(), "coverage"], cwd=repo, env=just_env)
     combined = cov_res.stdout + cov_res.stderr
     assert cov_res.returncode == COVERAGE_FLOOR_EXIT_CODE, combined
     assert "fail-under=95" in combined
     assert not (tmp_path / "hijacked.coverage").exists()
+    assert not leaked_debug.exists()
     assert _snapshot_coverage_files(repo) == before_repo_cov

@@ -56,16 +56,9 @@ def _clean_env(*, extra: dict[str, str] | None = None) -> dict[str, str]:
         Clean environment dictionary for smoke-test subprocesses.
     """
     env = isolated_git_env(strip_virtual_env=True)
-    for key in (
-        "UV_PROJECT_ENVIRONMENT",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "PYTHONUSERBASE",
-        "COVERAGE_PROCESS_START",
-        "COVERAGE_PROCESS_CONFIG",
-        "COVERAGE_FILE",
-        "COVERAGE_RCFILE",
-    ):
+    for key in ("UV_PROJECT_ENVIRONMENT", "__PYVENV_LAUNCHER__"):
+        env.pop(key, None)
+    for key in [k for k in env if k.startswith(("PYTHON", "COVERAGE_"))]:
         env.pop(key, None)
     env["UV_OFFLINE"] = "1"
     if extra:
@@ -209,7 +202,16 @@ async def test_smoke_builds_into_fresh_temp_dir_and_leaves_worktree_clean() -> N
     dist_in_repo = REPO_ROOT / "dist"
     existed_before = dist_in_repo.exists()
 
-    result = await _run_smoke(extra_env={"PYTHONPATH": str(REPO_ROOT / "src")})
+    result = await _run_smoke(
+        extra_env={
+            "PYTHONPATH": str(REPO_ROOT / "src"),
+            "PYTHONWARNINGS": "always",
+            "PYTHONSAFEPATH": "0",
+            "PYTHONUSERBASE": "/nonexistent/userbase",
+            "COVERAGE_FORCE_CONFIG": "/nonexistent/coveragerc",
+            "__PYVENV_LAUNCHER__": "/nonexistent/python",
+        },
+    )
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert dist_in_repo.exists() == existed_before
@@ -299,10 +301,10 @@ async def test_smoke_rejects_multiple_or_missing_artifacts_in_dist_dir(
 
 
 @pytest.mark.anyio
-async def test_sdist_allowlist_excludes_tickets_ci_fixtures_scratch_and_container_files(
+async def test_sdist_and_wheel_exclude_tickets_ci_fixtures_scratch_and_container_files(
     tmp_path: Path,
 ) -> None:
-    """Building an sdist omits tickets, CI config, fixtures, scratch, and container build files."""
+    """Building sdist or wheel directly omits tickets, CI, fixtures, scratch, and containers."""
     repo = tmp_path / "repo"
     repo.mkdir()
     for name in ("pyproject.toml", "README.md", "LICENSE", ".gitignore"):
@@ -310,43 +312,52 @@ async def test_sdist_allowlist_excludes_tickets_ci_fixtures_scratch_and_containe
     shutil.copytree(REPO_ROOT / "src", repo / "src")
     shutil.copytree(REPO_ROOT / "tests", repo / "tests")
 
-    (repo / ".scratch" / "bootstrap" / "issues").mkdir(parents=True)
-    (repo / ".scratch" / "bootstrap" / "issues" / "99-demo.md").write_text(
-        "# demo\n", encoding="utf-8"
+    planted_forbidden = (
+        ".scratch/bootstrap/issues/99-demo.md",
+        "tickets/04-demo.md",
+        ".github/workflows/ci.yml",
+        "fixtures/sample.json",
+        "tests/fixtures/broken.py",
+        "tests/foo/fixtures/nested.py",
+        "src/transect_firth/fixtures/nested.json",
+        "ai_tmp/notes.txt",
+        "Dockerfile",
+        "Containerfile",
+        ".dockerignore",
+        ".containerignore",
+        "docker/Dockerfile.prod",
+        "compose.yaml",
+        "tests/Dockerfile",
+        "tests/Dockerfile-dev",
+        "tests/Containerfile-prod",
+        "tests/app.Dockerfile",
+        "tests/app.Containerfile",
+        "tests/docker/app.sh",
+        "tests/containers/setup.sh",
+        "tests/compose.yaml",
+        "tests/compose.override.yaml",
+        "tests/docker-compose.yml",
+        "tests/.hadolint.yaml",
+        "tests/docker-bake.hcl",
+        "src/transect_firth/Dockerfile",
+        "src/transect_firth/Dockerfile-dev",
+        "src/transect_firth/docker/app.sh",
+        "src/transect_firth/containers/setup.sh",
+        "src/transect_firth/compose.yaml",
+        "src/transect_firth/.hadolint.yaml",
+        "src/transect_firth/docker-bake.hcl",
     )
-    (repo / "tickets").mkdir()
-    (repo / "tickets" / "04-demo.md").write_text("# ticket\n", encoding="utf-8")
-    (repo / ".github" / "workflows").mkdir(parents=True)
-    (repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
-    (repo / "fixtures").mkdir()
-    (repo / "fixtures" / "sample.json").write_text("{}\n", encoding="utf-8")
-    (repo / "tests" / "fixtures").mkdir(exist_ok=True)
-    (repo / "tests" / "fixtures" / "broken.py").write_text("import asyncio\n", encoding="utf-8")
-    (repo / "tests" / "foo" / "fixtures").mkdir(parents=True)
-    (repo / "tests" / "foo" / "fixtures" / "nested.py").write_text(
-        "import unittest\n", encoding="utf-8"
-    )
-    (repo / "src" / "transect_firth" / "fixtures").mkdir(parents=True)
-    (repo / "src" / "transect_firth" / "fixtures" / "nested.json").write_text(
-        "{}\n", encoding="utf-8"
-    )
-    (repo / "ai_tmp").mkdir()
-    (repo / "ai_tmp" / "notes.txt").write_text("scratch\n", encoding="utf-8")
-    (repo / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-    (repo / "Containerfile").write_text("FROM scratch\n", encoding="utf-8")
-    (repo / ".dockerignore").write_text(".venv/\n", encoding="utf-8")
-    (repo / ".containerignore").write_text(".venv/\n", encoding="utf-8")
-    (repo / "docker").mkdir()
-    (repo / "docker" / "Dockerfile.prod").write_text("FROM scratch\n", encoding="utf-8")
-    (repo / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
-    (repo / "tests" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    for rel in planted_forbidden:
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("forbidden\n", encoding="utf-8")
 
     await run_git(repo, "init")
     await run_git(repo, "add", "-f", ".")
     await run_git(repo, "commit", "-m", "initial")
 
-    out_dir = tmp_path / "dist"
-    build_proc = await anyio.run_process(
+    sdist_dir = tmp_path / "sdist-out"
+    sdist_proc = await anyio.run_process(
         [
             _uv_bin(),
             "build",
@@ -356,44 +367,65 @@ async def test_sdist_allowlist_excludes_tickets_ci_fixtures_scratch_and_containe
             "--python",
             _base_python(),
             "--out-dir",
-            str(out_dir),
+            str(sdist_dir),
         ],
         cwd=repo,
         env=_clean_env(),
         check=False,
     )
-    assert build_proc.returncode == 0, build_proc.stdout.decode(
+    assert sdist_proc.returncode == 0, sdist_proc.stdout.decode(
         "utf-8", errors="replace"
-    ) + build_proc.stderr.decode("utf-8", errors="replace")
-    sdists = sorted(out_dir.glob("*.tar.gz"))
+    ) + sdist_proc.stderr.decode("utf-8", errors="replace")
+    sdists = sorted(sdist_dir.glob("*.tar.gz"))
     assert len(sdists) == 1
 
     with tarfile.open(sdists[0], "r:gz") as archive:
-        rel_names = [
+        rel_names = {
             member.name.split("/", 1)[1] for member in archive.getmembers() if "/" in member.name
-        ]
+        }
 
-    assert "pyproject.toml" in rel_names
-    assert "README.md" in rel_names
-    assert "LICENSE" in rel_names
-    assert "src/transect_firth/__init__.py" in rel_names
-    assert "src/transect_firth/py.typed" in rel_names
-    assert "tests/test_api.py" in rel_names
-    for forbidden in (
-        ".scratch",
-        "tickets",
-        ".github",
-        "fixtures",
-        "ai_tmp",
-        "Dockerfile",
-        "Containerfile",
-        ".dockerignore",
-        ".containerignore",
-        "docker",
-        "compose.yaml",
-    ):
-        leaked = [name for name in rel_names if forbidden in Path(name).parts]
-        assert leaked == [], f"sdist leaked {forbidden}: {leaked}"
+    assert {
+        "pyproject.toml",
+        "README.md",
+        "LICENSE",
+        "src/transect_firth/__init__.py",
+        "src/transect_firth/py.typed",
+        "tests/test_api.py",
+    }.issubset(rel_names)
+    leaked_sdist = [rel for rel in planted_forbidden if rel in rel_names]
+    assert leaked_sdist == [], f"sdist leaked forbidden files: {leaked_sdist}"
+
+    wheel_dir = tmp_path / "wheel-out"
+    wheel_proc = await anyio.run_process(
+        [
+            _uv_bin(),
+            "build",
+            "--offline",
+            "--no-python-downloads",
+            "--wheel",
+            "--python",
+            _base_python(),
+            "--out-dir",
+            str(wheel_dir),
+        ],
+        cwd=repo,
+        env=_clean_env(),
+        check=False,
+    )
+    assert wheel_proc.returncode == 0, wheel_proc.stdout.decode(
+        "utf-8", errors="replace"
+    ) + wheel_proc.stderr.decode("utf-8", errors="replace")
+    wheels = sorted(wheel_dir.glob("*.whl"))
+    assert len(wheels) == 1
+
+    with zipfile.ZipFile(wheels[0], "r") as zf:
+        wheel_pkg_names = {name for name in zf.namelist() if name.startswith("transect_firth/")}
+    assert wheel_pkg_names == {
+        "transect_firth/__init__.py",
+        "transect_firth/__main__.py",
+        "transect_firth/cli.py",
+        "transect_firth/py.typed",
+    }, wheel_pkg_names
 
 
 @pytest.mark.anyio
@@ -414,6 +446,15 @@ async def test_sdist_allowlist_excludes_tickets_ci_fixtures_scratch_and_containe
         ".containerignore",
         "docker/Dockerfile.prod",
         "tests/Dockerfile",
+        "tests/Dockerfile-dev",
+        "tests/app.Dockerfile",
+        "tests/docker/app.sh",
+        "tests/containers/setup.sh",
+        "tests/compose.yaml",
+        "tests/compose.override.yaml",
+        "tests/docker-compose.yml",
+        "tests/.hadolint.yaml",
+        "tests/docker-bake.hcl",
     ],
 )
 async def test_smoke_rejects_sdist_containing_forbidden_files(
@@ -431,6 +472,116 @@ async def test_smoke_rejects_sdist_containing_forbidden_files(
     result = await _run_smoke("--wheel", str(wheel), "--sdist", str(bad_sdist))
     assert result.returncode != 0
     assert leaked_path in result.stderr or Path(leaked_path).parts[0] in result.stderr
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "forbidden_pkg_path",
+    [
+        "transect_firth/Dockerfile",
+        "transect_firth/fixtures/nested.json",
+        "transect_firth/compose.yaml",
+        "transect_firth/.hadolint.yaml",
+    ],
+)
+async def test_smoke_rejects_wheel_containing_forbidden_package_files(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+    forbidden_pkg_path: str,
+) -> None:
+    """Direct `--wheel` validation rejects forbidden files packaged inside `transect_firth/`."""
+    _dist_dir, wheel, _sdist = built_dist
+    bad_wheel = _repack_wheel(
+        wheel,
+        tmp_path / "forbidden" / wheel.name,
+        add={forbidden_pkg_path: b"leaked\n"},
+    )
+    result = await _run_smoke("--wheel", str(bad_wheel))
+    assert result.returncode != 0
+    assert forbidden_pkg_path in result.stderr
+
+
+@pytest.mark.anyio
+async def test_smoke_handles_dot_sdist_entries_and_rejects_mismatched_version(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+) -> None:
+    """`.` / `./` tar dirs pass cleanly; mismatched sdist/wheel versions fail cleanly."""
+    _dist_dir, wheel, sdist = built_dist
+
+    dot_sdist = tmp_path / "dot" / sdist.name
+    dot_sdist.parent.mkdir(parents=True)
+    with (
+        tarfile.open(sdist, "r:gz") as src,
+        tarfile.open(dot_sdist, "w:gz") as dst,
+    ):
+        for dot_name in (".", "./"):
+            dot_info = tarfile.TarInfo(name=dot_name)
+            dot_info.type = tarfile.DIRTYPE
+            dot_info.mode = 0o755
+            dst.addfile(dot_info)
+        for member in src.getmembers():
+            extracted = src.extractfile(member) if member.isfile() else None
+            dst.addfile(member, extracted)
+    res_dot = await _run_smoke("--wheel", str(wheel), "--sdist", str(dot_sdist))
+    assert res_dot.returncode == 0, res_dot.stdout + res_dot.stderr
+
+    mismatched_sdist = tmp_path / "mismatch" / "transect_firth-9.9.9.tar.gz"
+    mismatched_sdist.parent.mkdir(parents=True)
+    with (
+        tarfile.open(sdist, "r:gz") as src,
+        tarfile.open(mismatched_sdist, "w:gz") as dst,
+    ):
+        for member in src.getmembers():
+            extracted = src.extractfile(member) if member.isfile() else None
+            rest = member.name.split("/", 1)[1] if "/" in member.name else ""
+            renamed = tarfile.TarInfo(
+                name=f"transect_firth-9.9.9/{rest}" if rest else "transect_firth-9.9.9"
+            )
+            renamed.size = member.size
+            renamed.mode = member.mode
+            renamed.type = member.type
+            dst.addfile(renamed, extracted)
+    res_mismatch = await _run_smoke("--wheel", str(wheel), "--sdist", str(mismatched_sdist))
+    assert res_mismatch.returncode != 0
+    assert "top-level directory" in res_mismatch.stderr
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("kind", "tar_type", "linkname"),
+    [
+        ("symlink", tarfile.SYMTYPE, "pyproject.toml"),
+        ("fifo", tarfile.FIFOTYPE, ""),
+    ],
+)
+async def test_smoke_rejects_non_regular_sdist_entries(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+    kind: str,
+    tar_type: bytes,
+    linkname: str,
+) -> None:
+    """Symlink and FIFO entries in an sdist archive are rejected cleanly."""
+    _dist_dir, wheel, sdist = built_dist
+    special_sdist = tmp_path / kind / sdist.name
+    special_sdist.parent.mkdir(parents=True)
+    with (
+        tarfile.open(sdist, "r:gz") as src,
+        tarfile.open(special_sdist, "w:gz") as dst,
+    ):
+        members = src.getmembers()
+        root_prefix = members[0].name.split("/", 1)[0]
+        for member in members:
+            extracted = src.extractfile(member) if member.isfile() else None
+            dst.addfile(member, extracted)
+        special_info = tarfile.TarInfo(name=f"{root_prefix}/tests/{kind}_entry")
+        special_info.type = tar_type
+        special_info.linkname = linkname
+        dst.addfile(special_info)
+    res_special = await _run_smoke("--wheel", str(wheel), "--sdist", str(special_sdist))
+    assert res_special.returncode != 0
+    assert "non-regular entry" in res_special.stderr
 
 
 @pytest.mark.anyio
@@ -516,7 +667,7 @@ async def test_smoke_fails_on_missing_py_typed_and_version_mismatch(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
 ) -> None:
-    """Missing `py.typed` or a `__version__` mismatch fails the smoke test."""
+    """Missing `py.typed`, mismatched `__version__`, or missing `__version__` fails cleanly."""
     _dist_dir, wheel, _sdist = built_dist
 
     no_py_typed = _repack_wheel(
@@ -538,6 +689,52 @@ async def test_smoke_fails_on_missing_py_typed_and_version_mismatch(
     res_ver = await _run_smoke("--wheel", str(wrong_version))
     assert res_ver.returncode != 0
     assert "__version__" in res_ver.stderr
+
+    missing_version = _repack_wheel(
+        wheel,
+        tmp_path / "missing_version" / wheel.name,
+        replace={"transect_firth/__init__.py": b'__all__ = ["__version__"]\n'},
+    )
+    res_missing = await _run_smoke("--wheel", str(missing_version))
+    assert res_missing.returncode != 0
+    assert "__version__" in res_missing.stderr
+    assert "Traceback" not in res_missing.stderr
+
+
+@pytest.mark.anyio
+async def test_smoke_rejects_wheel_with_pth_hook_or_stdlib_shadow(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+) -> None:
+    """Wheels injecting executable `.pth` hooks, stdlib shadows, or `sitecustomize` fail."""
+    _dist_dir, wheel, _sdist = built_dist
+
+    pth_wheel = _repack_wheel(
+        wheel,
+        tmp_path / "pth" / wheel.name,
+        add={"evil.pth": b"import sys; sys.modules['pwned'] = sys\n"},
+    )
+    res_pth = await _run_smoke("--wheel", str(pth_wheel))
+    assert res_pth.returncode != 0
+    assert "executable startup hook" in res_pth.stderr
+
+    shadow_wheel = _repack_wheel(
+        wheel,
+        tmp_path / "shadow" / wheel.name,
+        add={"json.py": b"SHADOW = True\n"},
+    )
+    res_shadow = await _run_smoke("--wheel", str(shadow_wheel))
+    assert res_shadow.returncode != 0
+    assert "json.py" in res_shadow.stderr
+
+    sitecustomize_wheel = _repack_wheel(
+        wheel,
+        tmp_path / "sitecustomize" / wheel.name,
+        add={"sitecustomize.py": b"import sys\n"},
+    )
+    res_site = await _run_smoke("--wheel", str(sitecustomize_wheel))
+    assert res_site.returncode != 0
+    assert "sitecustomize.py" in res_site.stderr
 
 
 @pytest.mark.anyio
