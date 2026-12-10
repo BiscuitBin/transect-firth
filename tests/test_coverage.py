@@ -364,6 +364,7 @@ def test_coverage_floor_is_95_and_configured_in_one_place() -> None:
     assert "subprocess" in parser.get("run", "patch").split()
     assert parser.getboolean("report", "show_missing") is True
     assert parser.getint("report", "precision") == EXPECTED_PRECISION
+    assert parser.getboolean("report", "include_namespace_packages") is True
     assert "fail_under" not in parser["report"]
 
     coveragerc_text = COVERAGERC.read_text(encoding="utf-8")
@@ -607,6 +608,73 @@ async def test_untested_branch_fails_combined_coverage_floor(tmp_path: Path) -> 
     combined = report_res.stdout + report_res.stderr
     assert report_res.returncode == COVERAGE_FLOOR_EXIT_CODE, combined
     assert "->" in combined
+    assert "fail-under=95" in combined
+
+
+@pytest.mark.anyio
+async def test_unimported_namespace_subpackage_module_counts_and_fails_floor(
+    tmp_path: Path,
+) -> None:
+    """An unimported module in a subdirectory without `__init__.py` counts and fails the floor."""
+    pkg_dir = tmp_path / "ns_pkg"
+    subns_dir = pkg_dir / "subns"
+    subns_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    # Deliberately omit subns/__init__.py so subns is a PEP 420 namespace subpackage.
+    (subns_dir / "unimported.py").write_text(
+        "def never_called(x: int) -> int:\n    if x > 0:\n        return x\n    return 0\n",
+        encoding="utf-8",
+    )
+    driver = tmp_path / "drive_ns.py"
+    driver.write_text("import ns_pkg\nassert ns_pkg.VALUE == 1\n", encoding="utf-8")
+
+    cov_file = tmp_path / ".coverage.ns_pkg"
+    env = _clean_coverage_env(cov_file, extra={"PYTHONPATH": str(tmp_path)})
+
+    erase_res = await _run_proc(
+        [sys.executable, "-m", "coverage", "erase", f"--rcfile={COVERAGERC}"],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert erase_res.returncode == 0, erase_res.stdout + erase_res.stderr
+
+    run_res = await _run_proc(
+        [
+            sys.executable,
+            "-m",
+            "coverage",
+            "run",
+            f"--rcfile={COVERAGERC}",
+            "--source=ns_pkg",
+            str(driver),
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert run_res.returncode == 0, run_res.stdout + run_res.stderr
+
+    combine_res = await _run_proc(
+        [sys.executable, "-m", "coverage", "combine", f"--rcfile={COVERAGERC}", "--quiet"],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert combine_res.returncode == 0, combine_res.stdout + combine_res.stderr
+
+    report_res = await _run_proc(
+        [
+            sys.executable,
+            "-m",
+            "coverage",
+            "report",
+            f"--rcfile={COVERAGERC}",
+            f"--fail-under={EXPECTED_FLOOR}",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    combined = report_res.stdout + report_res.stderr
+    assert report_res.returncode == COVERAGE_FLOOR_EXIT_CODE, combined
+    assert "unimported.py" in combined
     assert "fail-under=95" in combined
 
 

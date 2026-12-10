@@ -783,3 +783,85 @@ async def test_smoke_fails_on_broken_cli_and_main_even_with_source_on_pythonpath
     )
     assert res_main.returncode != 0
     assert "deliberately broken __main__" in res_main.stderr
+
+
+@pytest.mark.anyio
+async def test_smoke_fails_on_wheel_early_system_exit_and_os_exit(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+) -> None:
+    """A wheel raising `SystemExit(0)` or calling `os._exit(0)` on import fails both probes."""
+    _dist_dir, wheel, _sdist = built_dist
+
+    api_sysexit = _repack_wheel(
+        wheel,
+        tmp_path / "api_sysexit" / wheel.name,
+        replace={"transect_firth/__init__.py": b"raise SystemExit(0)\n"},
+    )
+    res_api_sys = await _run_smoke("--wheel", str(api_sysexit))
+    assert res_api_sys.returncode != 0
+    assert "SystemExit(0)" in res_api_sys.stderr
+
+    api_osexit = _repack_wheel(
+        wheel,
+        tmp_path / "api_osexit" / wheel.name,
+        replace={"transect_firth/__init__.py": b"import os\nos._exit(0)\n"},
+    )
+    res_api_os = await _run_smoke("--wheel", str(api_osexit))
+    assert res_api_os.returncode != 0
+    assert "api probe exited 0 without completing all assertions" in res_api_os.stderr
+
+    # Under `-I -S` (API probe), `site` is not loaded; under `-I` (CLI probe), `site` is loaded.
+    cli_sysexit = _repack_wheel(
+        wheel,
+        tmp_path / "cli_sysexit" / wheel.name,
+        replace={
+            "transect_firth/__init__.py": (
+                b"import sys\n"
+                b'if "site" in sys.modules:\n'
+                b"    raise SystemExit(0)\n"
+                b"from importlib.metadata import version\n"
+                b'__version__ = version("transect-firth")\n'
+                b'__all__ = ["__version__"]\n'
+            )
+        },
+    )
+    res_cli_sys = await _run_smoke("--wheel", str(cli_sysexit))
+    assert res_cli_sys.returncode != 0
+    assert "SystemExit(0)" in res_cli_sys.stderr
+
+    cli_osexit = _repack_wheel(
+        wheel,
+        tmp_path / "cli_osexit" / wheel.name,
+        replace={
+            "transect_firth/__init__.py": (
+                b"import os, sys\n"
+                b'if "site" in sys.modules:\n'
+                b"    os._exit(0)\n"
+                b"from importlib.metadata import version\n"
+                b'__version__ = version("transect-firth")\n'
+                b'__all__ = ["__version__"]\n'
+            )
+        },
+    )
+    res_cli_os = await _run_smoke("--wheel", str(cli_osexit))
+    assert res_cli_os.returncode != 0
+    assert "cli probe exited 0 without completing all assertions" in res_cli_os.stderr
+
+    # Attempting to scrape the completion token from sys.argv also fails because argv is scrubbed.
+    spoof_argv = _repack_wheel(
+        wheel,
+        tmp_path / "spoof_argv" / wheel.name,
+        replace={
+            "transect_firth/__init__.py": (
+                b"import os, sys\n"
+                b'tok = sys.argv[-1] if len(sys.argv) > 1 else ""\n'
+                b'sys.stdout.write(f"__WHEEL_SMOKE_COMPLETE__:api:{tok}\\n")\n'
+                b"sys.stdout.flush()\n"
+                b"os._exit(0)\n"
+            )
+        },
+    )
+    res_spoof = await _run_smoke("--wheel", str(spoof_argv))
+    assert res_spoof.returncode != 0
+    assert "api probe exited 0 without completing all assertions" in res_spoof.stderr

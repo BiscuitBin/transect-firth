@@ -10,6 +10,7 @@ patch = subprocess
 [report]
 show_missing = True
 precision = 2
+include_namespace_packages = True
 # The floor is the Justfile's coverage_floor (--fail-under), never also here.
 # Exclude only these four patterns (replaces coverage defaults so `# pragma: no cover`
 # and bare `...` cannot hide uncovered lines).

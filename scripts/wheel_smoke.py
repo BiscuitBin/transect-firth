@@ -14,6 +14,7 @@ import importlib.metadata
 import importlib.util
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from types import ModuleType
+
+COMPLETION_MARKER_PREFIX = "__WHEEL_SMOKE_COMPLETE__"
 
 REQUIRED_SDIST_FILES: frozenset[str] = frozenset(
     {
@@ -636,10 +639,11 @@ def _run_api_checks(venv_dir: Path, repo_root: Path) -> str:
     sys.meta_path.insert(0, recorder)
     try:
         import transect_firth  # ruff: ignore[import-outside-top-level]  Import is the probe subject and must run after recorder installation.
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         attempted = sorted(set(recorder.seen))
         suffix = f"; attempted non-stdlib imports: {attempted}" if attempted else ""
-        msg = f"import transect_firth failed ({exc}){suffix}"
+        detail = repr(exc) if isinstance(exc, SystemExit) else str(exc)
+        msg = f"import transect_firth failed ({detail}){suffix}"
         raise _SmokeError(msg) from exc
     finally:
         sys.meta_path.remove(recorder)
@@ -677,7 +681,7 @@ def _run_api_checks(venv_dir: Path, repo_root: Path) -> str:
     return expected_version
 
 
-def _probe_api(venv_dir: Path, repo_root: Path) -> int:
+def _probe_api(venv_dir: Path, repo_root: Path, completion_token: str) -> int:
     """Verify `import transect_firth` works in clean env and loads only stdlib modules.
 
     Returns:
@@ -692,6 +696,8 @@ def _probe_api(venv_dir: Path, repo_root: Path) -> int:
         f"wheel_smoke api: transect_firth {version} imported from clean venv "
         "with stdlib-only imports and valid metadata\n"
     )
+    sys.stdout.write(f"{COMPLETION_MARKER_PREFIX}:api:{completion_token}\n")
+    sys.stdout.flush()
     return 0
 
 
@@ -726,8 +732,9 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
     _check_sys_path_isolated(repo_root)
     try:
         import transect_firth  # ruff: ignore[import-outside-top-level]  Probes the installed wheel inside the clean venv.
-    except Exception as exc:
-        msg = f"import transect_firth failed before CLI check: {exc}"
+    except (Exception, SystemExit) as exc:
+        detail = repr(exc) if isinstance(exc, SystemExit) else str(exc)
+        msg = f"import transect_firth failed before CLI check: {detail}"
         raise _SmokeError(msg) from exc
 
     _check_package_location(transect_firth.__file__, venv_dir, repo_root)
@@ -775,7 +782,7 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
     return expected_line.strip()
 
 
-def _probe_cli(venv_dir: Path, repo_root: Path) -> int:
+def _probe_cli(venv_dir: Path, repo_root: Path, completion_token: str) -> int:
     """Verify the installed console script and `python -m transect_firth` in clean venv.
 
     Returns:
@@ -789,6 +796,8 @@ def _probe_cli(venv_dir: Path, repo_root: Path) -> int:
     sys.stdout.write(
         f"wheel_smoke cli: {version_text} verified via console script and python -m\n"
     )
+    sys.stdout.write(f"{COMPLETION_MARKER_PREFIX}:cli:{completion_token}\n")
+    sys.stdout.flush()
     return 0
 
 
@@ -874,11 +883,13 @@ def _run_probe_step(
     work_dir: Path,
     ctx: _SmokeContext,
 ) -> int:
-    """Execute one isolated in-venv probe and forward its output.
+    """Execute one isolated in-venv probe and verify it emitted its completion marker.
 
     Returns:
-        Exit status code of the isolated probe process.
+        Zero only if the isolated probe exits 0 after emitting its per-run completion marker.
     """
+    completion_token = secrets.token_hex(16)
+    expected_marker = f"{COMPLETION_MARKER_PREFIX}:{probe}:{completion_token}"
     venv_python = venv_dir / "bin" / "python"
     python_flags = ["-I", "-S"] if probe == "api" else ["-I"]
     proc = _run(
@@ -892,15 +903,28 @@ def _run_probe_step(
             str(venv_dir),
             "--repo-root",
             str(ctx.repo_root),
+            "--completion-token",
+            completion_token,
         ],
         cwd=work_dir,
         env=ctx.env,
     )
-    if proc.stdout:
-        sys.stdout.write(proc.stdout)
-    if proc.returncode != 0 and proc.stderr:
-        sys.stderr.write(proc.stderr)
-    return proc.returncode
+    marker_suffix = f"{expected_marker}\n"
+    completed = proc.stdout.endswith(marker_suffix) and (
+        len(proc.stdout) == len(marker_suffix) or proc.stdout[-len(marker_suffix) - 1] == "\n"
+    )
+    visible_stdout = proc.stdout[: -len(marker_suffix)] if completed else proc.stdout
+    if visible_stdout:
+        sys.stdout.write(visible_stdout)
+    if proc.returncode != 0:
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        return proc.returncode
+    if not completed:
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        return _fail(f"{probe} probe exited 0 without completing all assertions")
+    return 0
 
 
 def _smoke_wheel(wheel_path: Path, ctx: _SmokeContext) -> int:
@@ -999,11 +1023,12 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--probe", choices=("api", "cli"), help=argparse.SUPPRESS)
     parser.add_argument("--venv", help=argparse.SUPPRESS)
     parser.add_argument("--repo-root", help=argparse.SUPPRESS)
+    parser.add_argument("--completion-token", help=argparse.SUPPRESS)
 
     args = parser.parse_args(list(argv))
     if args.probe is not None:
-        if args.venv is None or args.repo_root is None:
-            parser.error("--probe requires --venv and --repo-root")
+        if args.venv is None or args.repo_root is None or not args.completion_token:
+            parser.error("--probe requires --venv, --repo-root, and --completion-token")
         return args
     if args.dist_dir is not None and (args.wheel is not None or args.sdist is not None):
         parser.error("--dist-dir cannot be combined with --wheel or --sdist")
@@ -1020,10 +1045,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     args = _parse_args(sys.argv[1:] if argv is None else argv)
 
+    if args.probe is not None:
+        sys.argv[1:] = []
     if args.probe == "api":
-        return _probe_api(Path(args.venv), Path(args.repo_root))
+        return _probe_api(Path(args.venv), Path(args.repo_root), args.completion_token)
     if args.probe == "cli":
-        return _probe_cli(Path(args.venv), Path(args.repo_root))
+        return _probe_cli(Path(args.venv), Path(args.repo_root), args.completion_token)
 
     uv_bin = shutil.which("uv")
     if uv_bin is None:
