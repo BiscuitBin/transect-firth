@@ -18,6 +18,11 @@ unexport UV_NO_CONFIG
 unexport UV_CONFIG_FILE
 export UV_PROJECT_ENVIRONMENT := justfile_directory() / ".venv"
 
+# Coverage floor over src/transect_firth/**: coverage's total, lines and branches
+# combined (--fail-under), not a separate floor for each. Lower the complexity,
+# not the number.
+coverage_floor := "95"
+
 # uv manages Python and the per-worktree .venv; uv.lock is the pin and
 # pyproject.toml is the manifest. Every check runs offline through
 # `uv run --frozen`, which never resolves or rewrites uv.lock.
@@ -99,9 +104,37 @@ lint:
     uv run --frozen python scripts/install_hooks.py --verify-lychee
     TRANSECT_FIRTH_HOOK_SCOPE=tracked uv run --frozen prek run --config .pre-commit-config.yaml --all-files
 
-# Run the test suite.
+# Run the test suite (uncovered, for quick local iteration).
 py-test *args:
     uv run --frozen pytest ${1+"$@"}
+
+# Run the test suite under coverage and enforce the combined line-and-branch floor.
+coverage:
+    #!/bin/sh
+    set -eu
+    rcfile={{quote(justfile_directory() / ".coveragerc")}}
+    tmp_base=${TMPDIR:-/tmp}
+    tmpdir=$(mktemp -d "${tmp_base%/}/transect-firth-coverage.XXXXXX")
+    trap 'rm -rf "$tmpdir"' EXIT
+    for var in $(env | awk -F= '/^COVERAGE_[A-Za-z0-9_]+=/ { print $1 }'); do
+        unset "$var"
+    done
+    unset COVERAGE_FILE COVERAGE_RCFILE COVERAGE_PROCESS_START COVERAGE_PROCESS_CONFIG COVERAGE_FORCE_CONFIG
+    export COVERAGE_FILE="$tmpdir/.coverage"
+    uv run --frozen coverage erase --rcfile="$rcfile"
+    uv run --frozen coverage run --rcfile="$rcfile" -m pytest
+    uv run --frozen coverage combine --rcfile="$rcfile" --quiet
+    uv run --frozen coverage report --rcfile="$rcfile" --fail-under "{{coverage_floor}}"
+
+# Build the source distribution and wheel into dist/, clearing stale artifacts first.
+build:
+    rm -rf dist
+    uv build --offline --no-python-downloads --no-create-gitignore --out-dir dist
+
+# Build wheel and sdist into a fresh temp dir and smoke-test them offline,
+# or pass `--dist-dir DIR` / `--wheel PATH [--sdist PATH]` for pre-built artifacts.
+wheel-smoke *args:
+    uv run --frozen python scripts/wheel_smoke.py ${1+"$@"}
 
 # Run every check offline, stopping at the first failure or worktree change.
 # Verify uv's version directly, then invoke the worktree's `.venv/bin/python` directly with
@@ -121,7 +154,8 @@ check:
         toml-check \
         spec-gate \
         lint \
-        py-test
+        coverage \
+        wheel-smoke
 
 # ------------------------------------------------------------------ audit ---
 

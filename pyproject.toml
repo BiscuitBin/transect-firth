@@ -33,6 +33,7 @@ Repository = "https://github.com/BiscuitBin/transect-firth"
 dev = [
   "alliumpy==3.6.1.post1",
   "anyio==4.16.0",
+  "coverage==7.18.0",
   "mypy==2.4.1",
   "prek==0.6.1",
   "pytest==9.2.0",
@@ -45,10 +46,44 @@ dev = [
 default-groups = ["dev"]
 required-version = "==0.13.13"
 
+[tool.hatch.build]
+# Shared across sdist and wheel so tickets, CI config, fixtures, scratch files, and
+# container build files never enter either distribution at any depth.
+exclude = [
+  "fixtures/",
+  ".scratch/",
+  "tickets/",
+  "ai_tmp/",
+  ".github/",
+  "docker/",
+  "containers/",
+  "Dockerfile",
+  "Dockerfile.*",
+  "Dockerfile-*",
+  "*.Dockerfile",
+  "Containerfile",
+  "Containerfile.*",
+  "Containerfile-*",
+  "*.Containerfile",
+  ".dockerignore",
+  ".containerignore",
+  "compose.yaml",
+  "compose.yml",
+  "compose.*.yaml",
+  "compose.*.yml",
+  "docker-compose.yaml",
+  "docker-compose.yml",
+  "docker-compose.*.yaml",
+  "docker-compose.*.yml",
+  ".hadolint.yaml",
+  ".hadolint.yml",
+  "docker-bake.*",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/transect_firth"]
 
 [tool.hatch.build.targets.sdist]
-# Explicit allowlist so tickets, CI config, fixtures, and scratch files never enter the sdist.
+# Explicit allowlist so tickets, CI config, fixtures, scratch files, and container build
+# files never enter the sdist.
 only-include = ["LICENSE", "README.md", "pyproject.toml", "src/transect_firth", "tests"]
-exclude = ["tests/fixtures/"]

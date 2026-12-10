@@ -626,7 +626,10 @@ def test_justfile_audit_validator_catches_regressions() -> None:
         ("unlocked-audit", healthy.replace("uv audit --locked", "uv audit")),
         (
             "audit-in-check",
-            healthy.replace("        py-test\n", "        py-test \\\n        audit\n"),
+            healthy.replace(
+                'scripts/check.py --just "{{just_executable()}}" \\\n',
+                'scripts/check.py --just "{{just_executable()}}" \\\n        audit \\\n',
+            ),
         ),
         (
             "missing-audit",
