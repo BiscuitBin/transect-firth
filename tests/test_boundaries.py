@@ -776,6 +776,7 @@ async def _init_commit_hook_repo(repo: Path) -> Path:
             repo / folder,
             ignore=shutil.ignore_patterns("__pycache__", "*.py[cod]"),
         )
+    shutil.copytree(REPO_ROOT / "docs" / "specs", repo / "docs" / "specs")
     tests_dir = repo / "tests"
     await anyio.Path(tests_dir).mkdir()
     (tests_dir / "test_smoke.py").write_text(
@@ -1134,3 +1135,381 @@ async def test_tach_pytest_plugin_is_disabled_and_never_creates_dot_tach() -> No
         "utf-8", errors="replace"
     )
     assert not (REPO_ROOT / ".tach").exists()
+
+
+@pytest.mark.parametrize(
+    ("stub_rel", "stub_body"),
+    [
+        (
+            "src/transect_firth/core_stub.pyi",
+            "from transect_firth.cli import build_parser as build_parser\n",
+        ),
+        (
+            "src/transect_firth/dev_dep_stub.pyi",
+            "import anyio\n\nSTREAM: anyio.abc.ByteStream\n",
+        ),
+        (
+            "src/transect_firth/nested/hidden.pyi",
+            "import requests\n",
+        ),
+        (
+            "src/transect_firth/UPPER.PYI",
+            "import anyio\n",
+        ),
+    ],
+)
+def test_pyi_stub_under_src_is_rejected_by_source_guard(
+    tmp_path: Path,
+    stub_rel: str,
+    stub_body: str,
+) -> None:
+    """`.pyi` stubs under `src/` are rejected because `tach` scans only `.py` files."""
+    cb = _load_check_boundaries()
+    mini = _make_mini_repo(tmp_path / "pyi-repo")
+    stub_path = mini / stub_rel
+    stub_path.parent.mkdir(parents=True, exist_ok=True)
+    stub_path.write_text(stub_body, encoding="utf-8")
+
+    errors = cb.check_package_source_guards(mini)
+    assert any(".pyi" in err.lower() and stub_rel in err for err in errors), errors
+
+    stub_path.unlink()
+    assert cb.check_package_source_guards(mini) == []
+
+
+@pytest.mark.anyio
+async def test_pyi_stub_under_src_fails_boundary_cli_then_passes_when_removed(
+    tmp_path: Path,
+) -> None:
+    """End-to-end `scripts/check_boundaries.py` rejects `.pyi` stubs importing entrypoint/anyio."""
+    mini = _make_mini_repo(tmp_path / "pyi-cli-repo")
+    stub_path = mini / "src" / "transect_firth" / "core_stub.pyi"
+    await anyio.Path(stub_path).write_text(
+        "import anyio\nfrom transect_firth.cli import build_parser as build_parser\n",
+        encoding="utf-8",
+    )
+
+    proc = await _run_proc(
+        [sys.executable, str(CHECK_BOUNDARIES_SCRIPT), "--repo-root", str(mini)],
+        cwd=REPO_ROOT,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, output
+    assert ".pyi" in output.lower()
+    assert "src/transect_firth/core_stub.pyi" in output
+
+    await anyio.Path(stub_path).unlink()
+    clean_proc = await _run_proc(
+        [sys.executable, str(CHECK_BOUNDARIES_SCRIPT), "--repo-root", str(mini)],
+        cwd=REPO_ROOT,
+    )
+    assert clean_proc.returncode == 0, clean_proc.stdout + clean_proc.stderr
+
+
+@pytest.mark.anyio
+async def test_boundaries_hook_blocks_pyi_stub_commit_under_src(tmp_path: Path) -> None:
+    """Staging a `.pyi` stub under `src/` triggers and fails the `boundaries` commit hook."""
+    repo = await _init_commit_hook_repo(tmp_path / "pyi-hook-repo")
+    path_env = {"PATH": f"{Path(_just_bin()).parent}{os.pathsep}{_clean_env()['PATH']}"}
+
+    await _assert_commit_boundaries_hook(
+        repo,
+        "src/transect_firth/stub_bypass.pyi",
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        "import anyio\n\n"
+        "from transect_firth.cli import build_parser\n\n"
+        '__all__ = ["anyio", "build_parser"]\n',
+        "attempt pyi stub bypass",
+        path_env,
+        expect_ok=False,
+        status_pattern=r"tach module boundaries\.+Failed",
+        detail_substring="stub_bypass.pyi",
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "snippet"),
+    [
+        (
+            "importlib-import-module",
+            (
+                "import importlib\n\n"
+                'def load() -> object:\n    return importlib.import_module("anyio")\n'
+            ),
+        ),
+        (
+            "from-importlib-import-module",
+            (
+                "from importlib import import_module\n\n"
+                'def load() -> object:\n    return import_module("anyio")\n'
+            ),
+        ),
+        (
+            "from-importlib-reload",
+            "from importlib import reload\n\nREF: object = reload\n",
+        ),
+        (
+            "importlib-util-spec",
+            (
+                "import importlib.util\n\n"
+                'SPEC = importlib.util.spec_from_file_location("x", "x.py")\n'
+            ),
+        ),
+        (
+            "from-importlib-util-find-spec",
+            'from importlib.util import find_spec\n\nSPEC = find_spec("anyio")\n',
+        ),
+        (
+            "importlib-machinery",
+            "import importlib.machinery\n\nREF: object = importlib.machinery\n",
+        ),
+        (
+            "builtin-dunder-import",
+            'def load() -> object:\n    return __import__("anyio")\n',
+        ),
+        (
+            "builtins-attr-dunder-import",
+            'import builtins\n\ndef load() -> object:\n    return builtins.__import__("anyio")\n',
+        ),
+        (
+            "getattr-dunder-import",
+            (
+                "import builtins\n\n"
+                'def load() -> object:\n    return getattr(builtins, "__import__")("anyio")\n'
+            ),
+        ),
+        (
+            "subscript-dunder-import",
+            (
+                "import builtins\n\n"
+                'def load() -> object:\n    return vars(builtins)["__import__"]("anyio")\n'
+            ),
+        ),
+        (
+            "runpy-run-module",
+            'import runpy\n\ndef load() -> object:\n    return runpy.run_module("anyio")\n',
+        ),
+        (
+            "zipimport",
+            "import zipimport\n\nREF: object = zipimport\n",
+        ),
+        (
+            "pkgutil-resolve-name",
+            (
+                "from pkgutil import resolve_name\n\n"
+                'def load() -> object:\n    return resolve_name("anyio")\n'
+            ),
+        ),
+    ],
+)
+def test_dynamic_module_loading_in_src_is_rejected_by_source_guard(
+    tmp_path: Path,
+    label: str,
+    snippet: str,
+) -> None:
+    """Dynamic module loading in `src/` is rejected by `check_package_source_guards`."""
+    cb = _load_check_boundaries()
+    mini = _make_mini_repo(tmp_path / f"dyn-{label}")
+    probe = mini / "src" / "transect_firth" / "lazy_loader.py"
+    probe.write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Deliberate dynamic module load probe."""\n\n' + snippet,
+        encoding="utf-8",
+    )
+
+    errors = cb.check_package_source_guards(mini)
+    assert any(
+        "dynamic module loading" in err.lower() and "src/transect_firth/lazy_loader.py" in err
+        for err in errors
+    ), errors
+
+    probe.unlink()
+    assert cb.check_package_source_guards(mini) == []
+
+
+@pytest.mark.anyio
+async def test_dynamic_module_loading_fails_boundary_cli_then_passes_when_removed(
+    tmp_path: Path,
+) -> None:
+    """End-to-end `scripts/check_boundaries.py` rejects `importlib.import_module` in `src/`."""
+    mini = _make_mini_repo(tmp_path / "dyn-cli-repo")
+    probe = mini / "src" / "transect_firth" / "lazy_loader.py"
+    await anyio.Path(probe).write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Lazy dev-dependency load probe."""\n\n'
+        "import importlib\n\n"
+        'def load() -> object:\n    return importlib.import_module("anyio")\n',
+        encoding="utf-8",
+    )
+
+    proc = await _run_proc(
+        [sys.executable, str(CHECK_BOUNDARIES_SCRIPT), "--repo-root", str(mini)],
+        cwd=REPO_ROOT,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, output
+    assert "dynamic module loading" in output.lower(), output
+    assert "src/transect_firth/lazy_loader.py" in output
+
+    await anyio.Path(probe).unlink()
+    clean_proc = await _run_proc(
+        [sys.executable, str(CHECK_BOUNDARIES_SCRIPT), "--repo-root", str(mini)],
+        cwd=REPO_ROOT,
+    )
+    assert clean_proc.returncode == 0, clean_proc.stdout + clean_proc.stderr
+
+
+def test_importlib_metadata_and_resources_remain_allowed_in_src(tmp_path: Path) -> None:
+    """Static `importlib.metadata` and `importlib.resources` imports are permitted in `src/`."""
+    cb = _load_check_boundaries()
+    mini = _make_mini_repo(tmp_path / "allowed-importlib")
+    helper = mini / "src" / "transect_firth" / "meta_helper.py"
+    helper.write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Allowed static importlib metadata/resources imports."""\n\n'
+        "from importlib import metadata, resources\n"
+        "from importlib.metadata import version\n"
+        "from importlib.resources import files\n\n"
+        "__all__ = ['files', 'metadata', 'resources', 'version']\n",
+        encoding="utf-8",
+    )
+    assert cb.check_package_source_guards(mini) == []
+
+
+@pytest.mark.parametrize(
+    ("label", "snippet"),
+    [
+        ("single-space", "# tach-ignore( ) transect_firth.cli\nimport transect_firth.cli\n"),
+        ("tab-reason", "# tach-ignore(\t) transect_firth.cli\nimport transect_firth.cli\n"),
+        ("nbsp-reason", "# tach-ignore(\u00a0) transect_firth.cli\nimport transect_firth.cli\n"),
+        (
+            "zero-width-space",
+            "# tach-ignore(\u200b) transect_firth.cli\nimport transect_firth.cli\n",
+        ),
+        (
+            "inline-after-comment",
+            "import transect_firth.cli  # note  # tach-ignore( )\n",
+        ),
+        (
+            "second-directive-blank",
+            "# tach-ignore(ok) # tach-ignore( ) transect_firth.cli\nimport transect_firth.cli\n",
+        ),
+        (
+            "external-blank-reason",
+            "# tach-ignore( ) requests\nimport requests\n",
+        ),
+        (
+            "unclosed-paren",
+            "# tach-ignore(unclosed\nimport transect_firth.cli\n",
+        ),
+    ],
+)
+def test_whitespace_and_blank_tach_ignore_reasons_rejected_by_source_guard(
+    tmp_path: Path,
+    label: str,
+    snippet: str,
+) -> None:
+    """Missing, whitespace, or invisible `# tach-ignore` reasons fail even when tach passes."""
+    cb = _load_check_boundaries()
+    mini = _make_mini_repo(tmp_path / f"ws-ignore-{label}")
+    init_py = mini / "src" / "transect_firth" / "__init__.py"
+    original = init_py.read_text(encoding="utf-8")
+    init_py.write_text(f"{original}\n{snippet}", encoding="utf-8")
+
+    errors = cb.check_package_source_guards(mini)
+    assert any(
+        "non-blank reason" in err.lower() and "src/transect_firth/__init__.py" in err
+        for err in errors
+    ), errors
+
+    init_py.write_text(original, encoding="utf-8")
+    assert cb.check_package_source_guards(mini) == []
+
+
+@pytest.mark.anyio
+async def test_whitespace_tach_ignore_on_real_violation_fails_boundary_cli(
+    tmp_path: Path,
+) -> None:
+    """End-to-end `scripts/check_boundaries.py` rejects `# tach-ignore( )` on a real violation."""
+    mini = _make_mini_repo(tmp_path / "ws-cli-repo")
+    init_py = mini / "src" / "transect_firth" / "__init__.py"
+    original = await anyio.Path(init_py).read_text(encoding="utf-8")
+    await anyio.Path(init_py).write_text(
+        f"{original}\n# tach-ignore( ) transect_firth.cli\nimport transect_firth.cli\n",
+        encoding="utf-8",
+    )
+
+    proc = await _run_proc(
+        [sys.executable, str(CHECK_BOUNDARIES_SCRIPT), "--repo-root", str(mini)],
+        cwd=REPO_ROOT,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, output
+    assert "non-blank reason" in output.lower(), output
+    assert "src/transect_firth/__init__.py" in output
+
+    await anyio.Path(init_py).write_text(original, encoding="utf-8")
+    clean_proc = await _run_proc(
+        [sys.executable, str(CHECK_BOUNDARIES_SCRIPT), "--repo-root", str(mini)],
+        cwd=REPO_ROOT,
+    )
+    assert clean_proc.returncode == 0, clean_proc.stdout + clean_proc.stderr
+
+
+def test_tach_ignore_reason_guard_ignores_strings_and_allows_visible_reason(
+    tmp_path: Path,
+) -> None:
+    """Docstrings, strings, prose comments, and real reasons do not trigger false positives."""
+    cb = _load_check_boundaries()
+    mini = _make_mini_repo(tmp_path / "valid-ignore-comment")
+    init_py = mini / "src" / "transect_firth" / "__init__.py"
+    original = init_py.read_text(encoding="utf-8")
+    init_py.write_text(
+        f"{original}\n"
+        'DOC_EXAMPLE = "# tach-ignore( ) inside a string literal"\n'
+        "# Prose mentioning tach-ignore( ) without leading hash is fine.\n"
+        "# tach-ignore(documented temporary exception) transect_firth.cli\n"
+        "import transect_firth.cli\n",
+        encoding="utf-8",
+    )
+    assert cb.check_package_source_guards(mini) == []
+
+
+def test_decision_record_0011_and_main_gates_align() -> None:
+    """Decision record 0011 follows 0009/0010, uses startup-coverage wording, and keeps gates."""
+    decisions_dir = REPO_ROOT / "docs" / "decisions"
+    adr_0009 = decisions_dir / "0009-vulnerability-audit-and-renovate.md"
+    adr_0010 = decisions_dir / "0010-allium-spec-gate.md"
+    adr_0011 = decisions_dir / "0011-module-boundaries-with-tach.md"
+    readme_text = (decisions_dir / "README.md").read_text(encoding="utf-8")
+    changelog_text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    assert adr_0009.is_file()
+    assert adr_0010.is_file()
+    assert adr_0011.is_file()
+    assert not (decisions_dir / "0009-module-boundaries-with-tach.md").exists()
+    assert not (decisions_dir / "0010-module-boundaries-with-tach.md").exists()
+
+    adr_text = adr_0011.read_text(encoding="utf-8")
+    assert adr_text.startswith("# 0011: Module boundaries with `tach`\n")
+    assert "startup coverage" in adr_text.lower()
+    assert "prove the dependency and boundary guarantees at run time" not in adr_text.lower()
+    assert "dynamic module loading" in adr_text.lower()
+    assert ".pyi" in adr_text
+
+    assert "| [0009](0009-vulnerability-audit-and-renovate.md) |" in readme_text
+    assert "| [0010](0010-allium-spec-gate.md) |" in readme_text
+    assert "| [0011](0011-module-boundaries-with-tach.md) |" in readme_text
+    assert "| Bootstrap 06 |" not in readme_text
+    assert "| Bootstrap 07 |" not in readme_text
+    assert "decision record `0009`" in changelog_text
+    assert "decision record `0010`" in changelog_text
+    assert "decision record `0011`" in changelog_text
+    assert (REPO_ROOT / "renovate.json").is_file()
+    assert (REPO_ROOT / ".github" / "workflows" / "audit.yml").is_file()
+    assert (REPO_ROOT / "docs" / "specs" / "spec-gate.toml").is_file()
+    assert (REPO_ROOT / "scripts" / "spec_gate.py").is_file()

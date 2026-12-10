@@ -3,6 +3,8 @@
 """Run tach boundary checks, config invariant guards, and throwaway positive controls offline."""
 
 import argparse
+import ast
+import io
 import json
 import os
 import posixpath
@@ -11,7 +13,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 import tomllib
+import unicodedata
 from itertools import starmap
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,6 +29,7 @@ UNDECLARED_EXTERNAL_PROBE = "requests"
 PRIVATE_SYMBOL_PROBE = "_TACH_PRIVATE_BOUNDARY_PROBE"
 ALLOWED_EXTERNAL_EXCLUDES: frozenset[str] = frozenset()
 _STAGE_META_MIN_FIELDS = 3
+_GETATTR_MIN_ARGS = 2
 _REGULAR_FILE_MODES: frozenset[str] = frozenset({"100644", "100755"})
 _SYMLINK_MODE = "120000"
 
@@ -55,6 +60,29 @@ _FORBIDDEN_TACH_FILENAMES: frozenset[str] = frozenset(
     },
 )
 _REQUIREMENTS_FILENAME_RE = re.compile(r"^requirements[^/]*\.txt$", re.IGNORECASE)
+_ALLOWED_IMPORTLIB_SUBMODULES: frozenset[str] = frozenset({"metadata", "resources"})
+_FORBIDDEN_DYNAMIC_MODULES: frozenset[str] = frozenset(
+    {"runpy", "zipimport", "_imp", "imp", "pydoc"},
+)
+_FORBIDDEN_DYNAMIC_ATTRS: frozenset[str] = frozenset(
+    {
+        "__import__",
+        "import_module",
+        "spec_from_file_location",
+        "spec_from_loader",
+        "module_from_spec",
+        "find_spec",
+        "exec_module",
+        "load_module",
+        "create_module",
+        "run_module",
+        "run_path",
+        "resolve_name",
+    },
+)
+_TACH_IGNORE_DIRECTIVE_RE = re.compile(
+    r"#\s*tach-ignore(?:\((?P<reason>[^)]*)\)|(?=$|[^A-Za-z0-9_-]))",
+)
 
 _GIT_REPO_ENV_VARS: tuple[str, ...] = (
     "GIT_DIR",
@@ -925,6 +953,397 @@ def _control_interface_enforcement(tach_bin: str, repo_root: Path) -> list[str]:
     return _run_control_in_throwaway(repo_root, mutate, verify)
 
 
+def _resolve_package_source_roots(resolved_root: Path) -> list[Path]:
+    """Return existing in-repo package source root directories (always including `src/`).
+
+    Returns:
+        Deduplicated list of existing source root directories under `resolved_root`.
+    """
+    candidates: list[str] = ["src"]
+    _errors, tach_data = _load_toml_file(resolved_root / "tach.toml", "tach.toml")
+    if tach_data is not None:
+        raw_roots = tach_data.get("source_roots")
+        if isinstance(raw_roots, list):
+            for item in raw_roots:
+                if not isinstance(item, str):
+                    continue
+                norm = _normalize_source_root(item)
+                if norm not in {".", "", "/"} and not norm.startswith(".."):
+                    candidates.append(norm)
+
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for rel in candidates:
+        candidate = (resolved_root / rel).resolve()
+        if candidate in seen or not candidate.is_dir():
+            continue
+        try:
+            candidate.relative_to(resolved_root)
+        except ValueError:
+            continue
+        seen.add(candidate)
+        roots.append(candidate)
+    return roots
+
+
+def _check_pyi_stubs(resolved_root: Path, source_roots: list[Path]) -> list[str]:
+    """Reject `.pyi` stub files under package source roots because `tach` scans only `.py`.
+
+    Returns:
+        List of violation messages; empty when no `.pyi` files exist under source roots.
+    """
+    errors: list[str] = []
+    for src_root in source_roots:
+        for path in _walk_repo_files(src_root):
+            if path.suffix.lower() == ".pyi":
+                rel = path.relative_to(resolved_root).as_posix()
+                errors.append(
+                    f"boundaries: .pyi stub file {rel} under package source is forbidden "
+                    "(tach scans only .py files)",
+                )
+    return errors
+
+
+def _check_import_stmt(node: ast.Import, rel_path: str) -> list[str]:
+    """Reject dynamic module loading imports in an `ast.Import` statement.
+
+    Returns:
+        List of violation messages for forbidden dynamic-loading imports.
+    """
+    errors: list[str] = []
+    for alias in node.names:
+        name = alias.name
+        top = name.split(".", 1)[0]
+        if name == "importlib":
+            errors.append(
+                f"boundaries: {rel_path}:{node.lineno}: dynamic module loading via "
+                "`import importlib` is forbidden in package source "
+                "(only importlib.metadata and importlib.resources are permitted)",
+            )
+        elif name.startswith("importlib."):
+            submod = name.split(".", 2)[1]
+            if submod not in _ALLOWED_IMPORTLIB_SUBMODULES:
+                errors.append(
+                    f"boundaries: {rel_path}:{node.lineno}: dynamic module loading via "
+                    f"`import {name}` is forbidden in package source",
+                )
+        elif top in _FORBIDDEN_DYNAMIC_MODULES:
+            errors.append(
+                f"boundaries: {rel_path}:{node.lineno}: dynamic module loading via "
+                f"`import {name}` is forbidden in package source",
+            )
+    return errors
+
+
+def _check_import_from_stmt(node: ast.ImportFrom, rel_path: str) -> list[str]:
+    """Reject dynamic module loading imports in an `ast.ImportFrom` statement.
+
+    Returns:
+        List of violation messages for forbidden dynamic-loading `from ... import` statements.
+    """
+    mod = node.module or ""
+    if not mod:
+        return []
+    top = mod.split(".", 1)[0]
+    errors: list[str] = []
+
+    if mod == "importlib":
+        errors.extend(
+            f"boundaries: {rel_path}:{node.lineno}: dynamic module loading via "
+            f"`from importlib import {alias.name}` is forbidden in package source"
+            for alias in node.names
+            if alias.name not in _ALLOWED_IMPORTLIB_SUBMODULES
+        )
+    elif mod.startswith("importlib."):
+        submod = mod.split(".", 2)[1]
+        if submod not in _ALLOWED_IMPORTLIB_SUBMODULES:
+            errors.append(
+                f"boundaries: {rel_path}:{node.lineno}: dynamic module loading via "
+                f"`from {mod} import ...` is forbidden in package source",
+            )
+    elif top in _FORBIDDEN_DYNAMIC_MODULES:
+        errors.append(
+            f"boundaries: {rel_path}:{node.lineno}: dynamic module loading via "
+            f"`from {mod} import ...` is forbidden in package source",
+        )
+    elif mod == "builtins":
+        errors.extend(
+            f"boundaries: {rel_path}:{node.lineno}: dynamic module loading via "
+            f"`from builtins import {alias.name}` is forbidden in package source"
+            for alias in node.names
+            if alias.name in {"__import__", "*"}
+        )
+    elif mod == "pkgutil":
+        errors.extend(
+            f"boundaries: {rel_path}:{node.lineno}: dynamic module loading via "
+            f"`from pkgutil import {alias.name}` is forbidden in package source"
+            for alias in node.names
+            if alias.name in {"resolve_name", "*"}
+        )
+    return errors
+
+
+def _is_getattr_target(func: ast.expr) -> bool:
+    """Return whether `func` refers to `getattr`.
+
+    Returns:
+        `True` if `func` is `getattr` or `*.getattr`.
+    """
+    return (isinstance(func, ast.Name) and func.id == "getattr") or (
+        isinstance(func, ast.Attribute) and func.attr == "getattr"
+    )
+
+
+def _getattr_forbidden_attr(node: ast.AST) -> str | None:
+    """Return the forbidden attribute name if `node` is `getattr(..., '<forbidden>')`.
+
+    Returns:
+        Forbidden attribute string, or `None` if `node` is not a matching `getattr` call.
+    """
+    if not isinstance(node, ast.Call) or not _is_getattr_target(node.func):
+        return None
+    if len(node.args) < _GETATTR_MIN_ARGS:
+        return None
+    attr_arg = node.args[1]
+    if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+        return attr_arg.value if attr_arg.value in _FORBIDDEN_DYNAMIC_ATTRS else None
+    return None
+
+
+def _check_dynamic_call_or_access(node: ast.AST, rel_path: str) -> list[str]:
+    """Reject `__import__` references, dynamic-loader attributes, and `getattr` lookups.
+
+    Returns:
+        List of violation messages for this AST node.
+    """
+    lineno = getattr(node, "lineno", 1)
+    if isinstance(node, ast.Name) and node.id == "__import__":
+        msg = (
+            f"boundaries: {rel_path}:{lineno}: dynamic module loading via "
+            "`__import__` is forbidden in package source"
+        )
+        return [msg]
+    if isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_DYNAMIC_ATTRS:
+        msg = (
+            f"boundaries: {rel_path}:{lineno}: dynamic module loading via "
+            f"`.{node.attr}` is forbidden in package source"
+        )
+        return [msg]
+    getattr_name = _getattr_forbidden_attr(node)
+    if getattr_name is not None:
+        msg = (
+            f"boundaries: {rel_path}:{lineno}: dynamic module loading via "
+            f"`getattr(..., {getattr_name!r})` is forbidden in package source"
+        )
+        return [msg]
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.slice, ast.Constant)
+        and node.slice.value == "__import__"
+    ):
+        msg = (
+            f"boundaries: {rel_path}:{lineno}: dynamic module loading via "
+            "`['__import__']` lookup is forbidden in package source"
+        )
+        return [msg]
+    return []
+
+
+def _check_dynamic_imports_in_file(source: str, rel_path: str) -> list[str]:
+    """Parse one package `.py` source string and reject dynamic module loading.
+
+    Returns:
+        List of violation messages; empty when clean.
+    """
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError as exc:
+        return [f"boundaries: {rel_path}:{exc.lineno or 1}: failed to parse Python source: {exc}"]
+
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            errors.extend(_check_import_stmt(node, rel_path))
+        elif isinstance(node, ast.ImportFrom):
+            errors.extend(_check_import_from_stmt(node, rel_path))
+        else:
+            errors.extend(_check_dynamic_call_or_access(node, rel_path))
+    return errors
+
+
+def _has_visible_reason(reason: str | None) -> bool:
+    """Return whether a `# tach-ignore(...)` reason has at least one visible character.
+
+    Returns:
+        `True` when `reason` is non-None and contains a non-whitespace, non-control/format char.
+    """
+    if reason is None:
+        return False
+    return any(not (ch.isspace() or unicodedata.category(ch) in {"Cf", "Cc"}) for ch in reason)
+
+
+def _check_tach_ignore_reasons_in_file(source: str, rel_path: str) -> list[str]:
+    """Reject `# tach-ignore` comments whose reason is missing, whitespace-only, or invisible.
+
+    Returns:
+        List of violation messages; empty when every `# tach-ignore` comment carries a visible
+        reason.
+    """
+    errors: list[str] = []
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError) as exc:
+        return [f"boundaries: {rel_path}: failed to tokenize comments: {exc}"]
+
+    for tok in tokens:
+        if tok.type != tokenize.COMMENT:
+            continue
+        errors.extend(
+            f"boundaries: {rel_path}:{tok.start[0]}: # tach-ignore directive must "
+            "carry a non-blank reason"
+            for match in _TACH_IGNORE_DIRECTIVE_RE.finditer(tok.string)
+            if not _has_visible_reason(match.group("reason"))
+        )
+    return errors
+
+
+def check_package_source_guards(repo_root: Path) -> list[str]:
+    """Enforce package-source boundary guards that `tach 0.35.3` alone cannot cover.
+
+    Checks all files under package source roots (`src/`):
+    - Rejects `.pyi` stub files (`tach` scans only `.py`).
+    - Rejects dynamic module loading (`importlib.import_module`, `__import__`,
+        `importlib.util` spec loading, `runpy`, etc.) while permitting `importlib.metadata` and
+        `importlib.resources`.
+    - Rejects missing, whitespace-only, or invisible `# tach-ignore` reasons (such as
+        `# tach-ignore( )`), which `tach 0.35.3` otherwise accepts.
+
+    Returns:
+        List of violation messages; empty when clean.
+    """
+    resolved_root = repo_root.resolve()
+    source_roots = _resolve_package_source_roots(resolved_root)
+    errors = _check_pyi_stubs(resolved_root, source_roots)
+
+    for src_root in source_roots:
+        for path in _walk_repo_files(src_root):
+            if path.suffix.lower() != ".py":
+                continue
+            rel = path.relative_to(resolved_root).as_posix()
+            try:
+                source = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                errors.append(f"boundaries: failed to read {rel}: {exc}")
+                continue
+            errors.extend(_check_dynamic_imports_in_file(source, rel))
+            errors.extend(_check_tach_ignore_reasons_in_file(source, rel))
+    return errors
+
+
+def _control_pyi_stub_rejected(repo_root: Path) -> list[str]:
+    """Prove a `.pyi` stub under `src/` is rejected by `check_package_source_guards`.
+
+    Returns:
+        List of failure messages; empty when the positive control fires.
+    """
+    stub_rel = "src/transect_firth/_tach_stub_control.pyi"
+
+    def mutate(tmp: Path) -> str | None:
+        stub = tmp / stub_rel
+        stub.write_text(
+            "import anyio\nfrom transect_firth.cli import build_parser\n",
+            encoding="utf-8",
+        )
+        return None
+
+    def verify(tmp: Path) -> list[str]:
+        guard_errors = check_package_source_guards(tmp)
+        if not any(".pyi" in err.lower() and stub_rel in err for err in guard_errors):
+            msg = (
+                f"boundaries: .pyi stub positive control did not reject {stub_rel}: "
+                f"{guard_errors!r}"
+            )
+            return [msg]
+        return []
+
+    return _run_control_in_throwaway(repo_root, mutate, verify)
+
+
+def _control_dynamic_module_loading_rejected(repo_root: Path) -> list[str]:
+    """Prove dynamic module loading in `src/` fails `check_package_source_guards`.
+
+    Returns:
+        List of failure messages; empty when all three dynamic-load probes fire.
+    """
+    probes: tuple[tuple[str, str], ...] = (
+        (
+            "src/transect_firth/_dyn_import_module_probe.py",
+            'import importlib\n\nMOD = importlib.import_module("anyio")\n',
+        ),
+        (
+            "src/transect_firth/_dyn_dunder_import_probe.py",
+            'MOD = __import__("anyio")\n',
+        ),
+        (
+            "src/transect_firth/_dyn_spec_probe.py",
+            (
+                "import importlib.util\n\n"
+                'SPEC = importlib.util.spec_from_file_location("x", "x.py")\n'
+            ),
+        ),
+    )
+
+    def mutate(tmp: Path) -> str | None:
+        for rel, content in probes:
+            (tmp / rel).write_text(content, encoding="utf-8")
+        return None
+
+    def verify(tmp: Path) -> list[str]:
+        guard_errors = check_package_source_guards(tmp)
+        return [
+            f"boundaries: dynamic-loading positive control did not reject {rel}: {guard_errors!r}"
+            for rel, _content in probes
+            if not any(
+                rel in err and "dynamic module loading" in err.lower() for err in guard_errors
+            )
+        ]
+
+    return _run_control_in_throwaway(repo_root, mutate, verify)
+
+
+def _control_whitespace_tach_ignore_rejected(repo_root: Path) -> list[str]:
+    """Prove `# tach-ignore( )` on a real layer violation fails `check_package_source_guards`.
+
+    Returns:
+        List of failure messages; empty when the positive control fires.
+    """
+
+    def mutate(tmp: Path) -> str | None:
+        init_file = tmp / "src" / "transect_firth" / "__init__.py"
+        if not init_file.is_file():
+            return "boundaries: missing src/transect_firth/__init__.py for whitespace ignore check"
+        _append_source(
+            init_file,
+            "# tach-ignore( ) transect_firth.cli\nimport transect_firth.cli\n",
+        )
+        return None
+
+    def verify(tmp: Path) -> list[str]:
+        guard_errors = check_package_source_guards(tmp)
+        if not any(
+            "src/transect_firth/__init__.py" in err and "non-blank reason" in err.lower()
+            for err in guard_errors
+        ):
+            msg = (
+                "boundaries: whitespace-only # tach-ignore( ) positive control did not fire: "
+                f"{guard_errors!r}"
+            )
+            return [msg]
+        return []
+
+    return _run_control_in_throwaway(repo_root, mutate, verify)
+
+
 def check_boundary_positive_controls(tach_bin: str, repo_root: Path) -> list[str]:
     """Run all tach positive controls on throwaway copies without touching real `src/`.
 
@@ -951,6 +1370,9 @@ def check_boundary_positive_controls(tach_bin: str, repo_root: Path) -> list[str
             "UnusedIgnoreDirective",
         ),
         *_control_interface_enforcement(tach_bin, resolved_root),
+        *_control_pyi_stub_rejected(resolved_root),
+        *_control_dynamic_module_loading_rejected(resolved_root),
+        *_control_whitespace_tach_ignore_rejected(resolved_root),
     ]
 
 
@@ -1080,12 +1502,13 @@ def _materialize_tracked_snapshot(git_bin: str, repo_root: Path, dest: Path) -> 
 
 
 def _run_all_checks_on_root(tach_bin: str, target_root: Path) -> list[str]:
-    """Run config invariants, `tach check`, `tach check-external`, and positive controls.
+    """Run config invariants, source guards, `tach check`, `tach check-external`, and controls.
 
     Returns:
         Combined list of failure messages; empty when every check passes.
     """
     errors = check_tach_config_invariants(target_root)
+    errors.extend(check_package_source_guards(target_root))
     errors.extend(_run_live_tach_commands(tach_bin, target_root))
     errors.extend(check_boundary_positive_controls(tach_bin, target_root))
     return errors
