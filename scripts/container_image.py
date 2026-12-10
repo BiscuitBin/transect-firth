@@ -12,7 +12,9 @@ entrypoint, verifies `transect-firth --version` matches the expected package ver
 """
 
 import argparse
+import csv
 import email.parser
+import io
 import json
 import os
 import platform
@@ -23,6 +25,7 @@ import sys
 import tempfile
 import tomllib
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -87,6 +90,15 @@ FORBIDDEN_IMAGE_PATHS: tuple[str, ...] = (
     "/usr/lib/python3.15/ensurepip",
     "/usr/lib/python3.15/turtledemo",
     "/usr/bin/pydoc3.15",
+    "/usr/bin/apk",
+    "/sbin/apk",
+    "/lib/apk",
+    "/usr/lib/apk",
+    "/etc/apk",
+    "/usr/share/apk",
+    "/usr/share/doc/apk",
+    "/var/cache/apk",
+    "/var/lib/apk",
     "/build",
     "/src",
     "/tests",
@@ -97,7 +109,18 @@ FORBIDDEN_VENV_FILENAMES: tuple[str, ...] = (
     "uv_cache.json",
     "REQUESTED",
 )
-FORBIDDEN_PATH_TOOLS: tuple[str, ...] = ("uv", "pip", "pip3")
+FORBIDDEN_SBOM_PREFIXES: tuple[str, ...] = ("apk-tools-", "py3-pip-wheel-")
+FORBIDDEN_PATH_TOOLS: tuple[str, ...] = ("apk", "uv", "pip", "pip3")
+
+
+@dataclass(frozen=True)
+class _BuildContext:
+    """Validated inputs assembled into a single `docker buildx build` command."""
+
+    dockerfile: Path
+    staging_dir: Path
+    wheel_name: str
+    oci_staging_dest: Path | None
 
 
 class _ImageError(Exception):
@@ -418,11 +441,28 @@ def _export_locked_runtime_requirements(
         raise _ImageError(msg)
 
 
+def _format_oci_output_spec(dest: Path) -> str:
+    """Format a single Buildx OCI exporter spec as CSV so paths cannot inject fields.
+
+    Returns:
+        Single CSV-encoded `--output` value with `type=oci` and `dest=<path>`.
+
+    Raises:
+        _ImageError: If `dest` contains line breaks incompatible with Buildx CSV options.
+    """
+    dest_str = str(dest)
+    if "\n" in dest_str or "\r" in dest_str:
+        msg = f"OCI layout destination cannot contain line breaks: {dest_str!r}"
+        raise _ImageError(msg)
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="")
+    writer.writerow(["type=oci", f"dest={dest_str}"])
+    return buf.getvalue()
+
+
 def _assemble_buildx_cmd(
     docker_bin: str,
-    dockerfile: Path,
-    staging_dir: Path,
-    wheel_name: str,
+    ctx: _BuildContext,
     args: argparse.Namespace,
 ) -> list[str]:
     """Assemble the `docker buildx build` command line without ever adding `--push`.
@@ -438,11 +478,11 @@ def _assemble_buildx_cmd(
     cmd.extend(
         [
             "--file",
-            str(dockerfile),
+            str(ctx.dockerfile),
             "--platform",
             ",".join(platforms),
             "--build-arg",
-            f"WHEEL_FILENAME={wheel_name}",
+            f"WHEEL_FILENAME={ctx.wheel_name}",
         ]
     )
     if args.no_cache:
@@ -450,17 +490,29 @@ def _assemble_buildx_cmd(
     if args.iidfile is not None:
         args.iidfile.parent.mkdir(parents=True, exist_ok=True)
         cmd.extend(["--iidfile", str(args.iidfile)])
-    if args.oci_layout is not None:
-        args.oci_layout.parent.mkdir(parents=True, exist_ok=True)
+    if ctx.oci_staging_dest is not None:
         for tag in args.tag or []:
             cmd.extend(["--tag", tag])
-        cmd.extend(["--output", f"type=oci,dest={args.oci_layout}"])
+        cmd.extend(["--output", _format_oci_output_spec(ctx.oci_staging_dest)])
     else:
         for tag in tags:
             cmd.extend(["--tag", tag])
         cmd.append("--load")
-    cmd.append(str(staging_dir))
+    cmd.append(str(ctx.staging_dir))
     return cmd
+
+
+def _finalize_oci_layout(oci_staging_dest: Path, final_oci_dest: Path) -> None:
+    """Verify the staged OCI archive exists and move it to the caller's destination path.
+
+    Raises:
+        _ImageError: If `docker buildx build` did not produce `oci_staging_dest`.
+    """
+    if not oci_staging_dest.is_file():
+        msg = f"docker buildx build did not write OCI archive at {oci_staging_dest}"
+        raise _ImageError(msg)
+    final_oci_dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(oci_staging_dest), str(final_oci_dest))
 
 
 def _build_image(args: argparse.Namespace) -> None:
@@ -476,7 +528,13 @@ def _build_image(args: argparse.Namespace) -> None:
         raise _ImageError(msg)
 
     platforms = _parse_platforms(args.platform)
-    tags: list[str] = args.tag or [DEFAULT_IMAGE_TAG]
+    final_oci_dest: Path | None = None
+    if args.oci_layout is not None:
+        final_oci_dest = args.oci_layout.resolve()
+        if final_oci_dest.exists() and final_oci_dest.is_dir():
+            msg = f"--oci-layout destination is an existing directory: {final_oci_dest}"
+            raise _ImageError(msg)
+
     uv_bin = _require_executable("uv")
     docker_bin = _require_executable("docker")
     env = _clean_env()
@@ -494,9 +552,22 @@ def _build_image(args: argparse.Namespace) -> None:
         )
         shutil.copy2(wheel_path, staging_dir / wheel_path.name)
 
-        cmd = _assemble_buildx_cmd(docker_bin, dockerfile, staging_dir, wheel_path.name, args)
+        oci_staging_dest = tmp_dir / "oci-layout.tar" if final_oci_dest is not None else None
+        cmd = _assemble_buildx_cmd(
+            docker_bin,
+            _BuildContext(
+                dockerfile=dockerfile,
+                staging_dir=staging_dir,
+                wheel_name=wheel_path.name,
+                oci_staging_dest=oci_staging_dest,
+            ),
+            args,
+        )
         _run_stream(cmd, cwd=repo_root, env=env, label="docker buildx build")
+        if oci_staging_dest is not None and final_oci_dest is not None:
+            _finalize_oci_layout(oci_staging_dest, final_oci_dest)
 
+    tags: list[str] = args.tag or [DEFAULT_IMAGE_TAG]
     target_desc = (
         f"oci-layout={args.oci_layout}" if args.oci_layout is not None else ", ".join(tags)
     )
@@ -622,39 +693,102 @@ def _validate_image_config(image: str, inspected: dict[str, object]) -> None:
 
 
 def _build_runtime_probe_script(expected_version: str, completion_marker: str) -> str:
-    """Build the in-container Python probe checking UID/GID, Python flags, and hygiene.
+    """Build the in-container Python probe checking UID/GID, flags, `/opt/venv` perms, and hygiene.
+
+    Uses explicit conditionals rather than `assert` so `PYTHONOPTIMIZE=1` / `-O` cannot strip
+    any check.
 
     Returns:
-        Inline Python probe script string executed inside the container.
+        Python probe script string executed inside the container.
     """
-    return (
-        "import importlib.util, os, shutil, sys; "
-        "from pathlib import Path; "
-        "import transect_firth; "
-        "assert os.getuid() != 0 and os.geteuid() != 0, f'running as root uid={os.getuid()}'; "
-        "assert os.getgid() != 0 and os.getegid() != 0, f'running as root gid={os.getgid()}'; "
-        f"assert sys.version_info[:2] == {EXPECTED_IMAGE_PYTHON!r}, "
-        "f'unexpected Python {sys.version_info[:2]}'; "
-        "assert sys.flags.dont_write_bytecode == 1, 'PYTHONDONTWRITEBYTECODE not active'; "
-        "assert sys.flags.no_user_site == 1, 'PYTHONNOUSERSITE not active'; "
-        "assert sys.flags.safe_path is True, 'PYTHONSAFEPATH not active'; "
-        "assert os.environ.get('PYTHONUNBUFFERED') == '1', 'PYTHONUNBUFFERED not set to 1'; "
-        f"assert transect_firth.__version__ == {expected_version!r}, "
-        "f'unexpected __version__={transect_firth.__version__!r}'; "
-        "pkg_file = Path(transect_firth.__file__).resolve(); "
-        "assert pkg_file.is_relative_to(Path('/opt/venv')), "
-        "f'unexpected package path {pkg_file}'; "
-        f"leaked_tools = [t for t in {FORBIDDEN_PATH_TOOLS!r} if shutil.which(t) is not None]; "
-        "assert not leaked_tools, f'forbidden tools on PATH: {leaked_tools}'; "
-        f"leaked = [m for m in {FORBIDDEN_IMAGE_MODULES!r} "
-        "if importlib.util.find_spec(m) is not None]; "
-        "assert not leaked, f'forbidden modules present in image: {leaked}'; "
-        f"present = [p for p in {FORBIDDEN_IMAGE_PATHS!r} if Path(p).exists()]; "
-        "assert not present, f'forbidden paths present in image: {present}'; "
-        f"leaked_venv = [str(p) for p in Path('/opt/venv').rglob('*') "
-        f"if p.name in {FORBIDDEN_VENV_FILENAMES!r} or p.name.startswith('activate')]; "
-        "assert not leaked_venv, f'forbidden venv artifacts in image: {leaked_venv}'; "
-        f"print({completion_marker!r})"
+    return "\n".join(
+        [
+            "import importlib.util, os, shutil, stat, sys",
+            "from pathlib import Path",
+            "failures = []",
+            "uid, euid = os.getuid(), os.geteuid()",
+            "gid, egid = os.getgid(), os.getegid()",
+            "if uid == 0 or euid == 0:",
+            "    failures.append(f'running as root uid={uid} euid={euid}')",
+            "if gid == 0 or egid == 0:",
+            "    failures.append(f'running as root gid={gid} egid={egid}')",
+            f"if sys.version_info[:2] != {EXPECTED_IMAGE_PYTHON!r}:",
+            "    failures.append(f'unexpected Python {sys.version_info[:2]}')",
+            "if sys.flags.dont_write_bytecode != 1:",
+            "    failures.append('PYTHONDONTWRITEBYTECODE not active')",
+            "if sys.flags.no_user_site != 1:",
+            "    failures.append('PYTHONNOUSERSITE not active')",
+            "if sys.flags.safe_path is not True:",
+            "    failures.append('PYTHONSAFEPATH not active')",
+            "if os.environ.get('PYTHONUNBUFFERED') != '1':",
+            "    failures.append('PYTHONUNBUFFERED not set to 1')",
+            "venv_root = Path('/opt/venv')",
+            "try:",
+            "    import transect_firth",
+            f"    if transect_firth.__version__ != {expected_version!r}:",
+            "        failures.append(f'unexpected __version__={transect_firth.__version__!r}')",
+            "    pkg_file = Path(transect_firth.__file__).resolve()",
+            "    if not pkg_file.is_relative_to(venv_root):",
+            "        failures.append(f'unexpected package path {pkg_file}')",
+            "except Exception as exc:",
+            "    failures.append(f'failed importing transect_firth: {exc}')",
+            f"leaked_tools = [t for t in {FORBIDDEN_PATH_TOOLS!r} if shutil.which(t) is not None]",
+            "if leaked_tools:",
+            "    failures.append(f'forbidden tools on PATH: {leaked_tools}')",
+            (
+                f"leaked_mods = [m for m in {FORBIDDEN_IMAGE_MODULES!r} "
+                "if importlib.util.find_spec(m) is not None]"
+            ),
+            "if leaked_mods:",
+            "    failures.append(f'forbidden modules present in image: {leaked_mods}')",
+            (
+                f"present_paths = [p for p in {FORBIDDEN_IMAGE_PATHS!r} "
+                "if Path(p).exists() or Path(p).is_symlink()]"
+            ),
+            "if present_paths:",
+            "    failures.append(f'forbidden paths present in image: {present_paths}')",
+            "sbom_dir = Path('/var/lib/db/sbom')",
+            "if sbom_dir.is_dir():",
+            (
+                "    leaked_sbom = [p.name for p in sbom_dir.iterdir() "
+                f"if p.name.startswith({FORBIDDEN_SBOM_PREFIXES!r})]"
+            ),
+            "    if leaked_sbom:",
+            "        failures.append(f'forbidden SBOM entries in image: {leaked_sbom}')",
+            "if not venv_root.is_dir():",
+            "    failures.append('missing /opt/venv directory')",
+            "else:",
+            (
+                "    leaked_venv = [str(p) for p in venv_root.rglob('*') "
+                f"if p.name in {FORBIDDEN_VENV_FILENAMES!r} or p.name.startswith('activate')]"
+            ),
+            "    if leaked_venv:",
+            "        failures.append(f'forbidden venv artifacts in image: {leaked_venv}')",
+            "    writable_venv = []",
+            "    for entry in (venv_root, *venv_root.rglob('*')):",
+            "        st = entry.lstat()",
+            "        if stat.S_ISLNK(st.st_mode):",
+            "            continue",
+            "        if st.st_uid != 0 or st.st_uid == euid or (st.st_mode & 0o022) != 0:",
+            "            mode = oct(st.st_mode & 0o777)",
+            "            writable_venv.append(f'{entry} (uid={st.st_uid} mode={mode})')",
+            "    if writable_venv:",
+            (
+                "        failures.append("
+                "f'/opt/venv entries modifiable by non-root: {writable_venv[:5]}')"
+            ),
+            "    probe_write = venv_root / '.smoke-write-probe'",
+            "    try:",
+            "        probe_write.open('x').close()",
+            "    except OSError:",
+            "        pass",
+            "    else:",
+            "        failures.append('runtime user was able to create a file inside /opt/venv')",
+            "if failures:",
+            "    sys.stderr.write('\\n'.join(failures) + '\\n')",
+            "    raise SystemExit(1)",
+            f"print({completion_marker!r})",
+        ]
     )
 
 

@@ -35,7 +35,8 @@ RUN test -n "${WHEEL_FILENAME}" \
     /opt/venv/CACHEDIR.TAG \
     /opt/venv/lib/python*/site-packages/*.dist-info/direct_url.json \
     /opt/venv/lib/python*/site-packages/*.dist-info/uv_cache.json \
-    /opt/venv/lib/python*/site-packages/*.dist-info/REQUESTED
+    /opt/venv/lib/python*/site-packages/*.dist-info/REQUESTED \
+  && chmod -R go-w /opt/venv
 
 # cgr.dev/chainguard/wolfi-base tag: latest (Dockerfile syntax forbids inline comments on FROM)
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:d755c5d7723c17bc9a1baed5b1461ebf50e94a39c7b306dfee2862eeb8ff4dcc AS runtime
@@ -44,9 +45,25 @@ FROM cgr.dev/chainguard/wolfi-base:latest@sha256:d755c5d7723c17bc9a1baed5b1461eb
 # Chainguard prunes superseded revisions and blocks rolling security fixes.
 # hadolint ignore=DL3018
 RUN apk add --no-cache python-3.15-base \
-  && rm -rf /usr/lib/python3.15/ensurepip /usr/lib/python3.15/turtledemo /usr/bin/pydoc3.15 /usr/share/python-wheels
+  && rm -rf \
+    /usr/lib/python3.15/ensurepip \
+    /usr/lib/python3.15/turtledemo \
+    /usr/bin/pydoc3.15 \
+    /usr/share/python-wheels \
+    /var/lib/db/sbom/py3-pip-wheel-*.spdx.json \
+    /usr/bin/apk \
+    /sbin/apk \
+    /usr/lib/libapk.so* \
+    /lib/apk \
+    /usr/lib/apk \
+    /etc/apk \
+    /usr/share/apk \
+    /usr/share/doc/apk \
+    /var/cache/apk \
+    /var/lib/apk \
+    /var/lib/db/sbom/apk-tools-*.spdx.json
 
-COPY --from=builder /opt/venv /opt/venv
+COPY --from=builder --chown=0:0 /opt/venv /opt/venv
 
 LABEL org.opencontainers.image.title="transect-firth" \
   org.opencontainers.image.description="MVP HTTP receiver for Transect DuckDB database files." \

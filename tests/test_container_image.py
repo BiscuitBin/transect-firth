@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Contract and behavioural tests for Dockerfile, .dockerignore, and scripts/container_image.py."""
 
+import csv
 import json
 import os
 import re
@@ -23,15 +24,21 @@ JUSTFILE = REPO_ROOT / "Justfile"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 CONTAINER_SCRIPT = REPO_ROOT / "scripts" / "container_image.py"
 
+SYNTAX_DIRECTIVE_RE = re.compile(r"^\s*#\s*syntax\s*=\s*(?P<ref>\S+)", re.IGNORECASE)
 FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?(?P<ref>\S+)(?:\s+AS\s+(?P<stage>[A-Za-z0-9_.-]+))?\s*$",
     re.IGNORECASE,
 )
+COPY_INSTRUCTION_RE = re.compile(r"^\s*COPY\s+(?P<rest>.+)$", re.IGNORECASE)
+RUN_INSTRUCTION_RE = re.compile(r"^\s*RUN\s+(?P<rest>.+)$", re.IGNORECASE)
+COPY_FROM_FLAG_RE = re.compile(r"--from=(?P<source>[^\s]+)", re.IGNORECASE)
+RUN_MOUNT_FLAG_RE = re.compile(r"--mount=(?P<spec>[^\s]+)", re.IGNORECASE)
 PINNED_REF_RE = re.compile(
     r"^(?P<image>[^:@\s]+):(?P<tag>[^@\s]+)@sha256:(?P<digest>[0-9a-f]{64})$",
 )
 RECIPE_HEADER_RE = re.compile(r"^(?P<name>[A-Za-z0-9_-]+)(?:\s+[^:]*)?:")
 EXPECTED_MIN_STAGES = 2
+EXPECTED_OCI_CSV_FIELDS = 2
 
 
 def _extract_recipe_block(justfile_text: str, recipe_name: str) -> str | None:
@@ -115,84 +122,124 @@ async def _run_container_script(
     )
 
 
-def _parse_from_stages(dockerfile_text: str) -> list[tuple[int, str, str | None, str]]:
-    """Parse every `FROM` instruction in `dockerfile_text` with its preceding comment line.
+def _logical_dockerfile_instructions(dockerfile_text: str) -> list[tuple[int, str, str]]:
+    """Collapse Dockerfile line continuations into `(start_line, instruction, prev_line)` tuples.
 
     Returns:
-        List of `(line_no, image_ref, stage_name, prev_line)` tuples.
+        List of logical non-comment instructions with their starting 1-indexed line number
+        and the immediately preceding raw line.
     """
-    lines = dockerfile_text.splitlines()
-    stages: list[tuple[int, str, str | None, str]] = []
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
+    raw_lines = dockerfile_text.splitlines()
+    instructions: list[tuple[int, str, str]] = []
+    idx = 0
+    while idx < len(raw_lines):
+        stripped = raw_lines[idx].strip()
         if not stripped or stripped.startswith("#"):
+            idx += 1
             continue
-        match = FROM_RE.match(line)
+        start_line = idx + 1
+        prev_line = raw_lines[idx - 1].strip() if idx > 0 else ""
+        parts = [stripped]
+        while parts[-1].endswith("\\") and idx + 1 < len(raw_lines):
+            parts[-1] = parts[-1][:-1].rstrip()
+            idx += 1
+            next_stripped = raw_lines[idx].strip()
+            if next_stripped and not next_stripped.startswith("#"):
+                parts.append(next_stripped)
+        instructions.append((start_line, " ".join(parts), prev_line))
+        idx += 1
+    return instructions
+
+
+def _validate_syntax_directives(dockerfile_text: str) -> list[str]:
+    """Reject any floating or unpinned `# syntax=` Dockerfile frontend directive.
+
+    Returns:
+        List of validation error messages.
+    """
+    errors: list[str] = []
+    for line_no, raw_line in enumerate(dockerfile_text.splitlines(), start=1):
+        match = SYNTAX_DIRECTIVE_RE.match(raw_line)
         if match is None:
             continue
-        prev = lines[idx - 1].strip() if idx > 0 else ""
-        stages.append((idx + 1, match.group("ref"), match.group("stage"), prev))
-    return stages
+        ref = match.group("ref").strip("\"'")
+        if PINNED_REF_RE.match(ref) is None:
+            errors.append(
+                f"Dockerfile:{line_no} syntax directive {ref!r} must pin :tag@sha256:<64-hex>",
+            )
+    return errors
 
 
-def test_dockerfile_meets_multi_stage_wolfi_pinning_and_nonroot_contract() -> None:
-    """`Dockerfile` pins every stage by digest+tag, uses Wolfi Python 3.15, and runs non-root."""
-    assert DOCKERFILE.is_file(), f"missing {DOCKERFILE}"
-    assert DOCKERIGNORE.is_file(), f"missing {DOCKERIGNORE}"
-    assert "*" in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+def _validate_copy_and_mount_sources(
+    line_no: int,
+    instruction: str,
+    declared_stages: set[str],
+) -> list[str]:
+    """Ensure `COPY --from=` and `RUN --mount=...from=` reference only declared stage aliases.
 
-    text = DOCKERFILE.read_text(encoding="utf-8")
-    assert "\r" not in text
-    assert text.endswith("\n")
+    Returns:
+        List of validation error messages.
+    """
+    errors: list[str] = []
+    copy_match = COPY_INSTRUCTION_RE.match(instruction)
+    if copy_match is not None:
+        for flag_match in COPY_FROM_FLAG_RE.finditer(copy_match.group("rest")):
+            source = flag_match.group("source").strip("\"'")
+            if source.lower() not in declared_stages:
+                errors.append(
+                    f"Dockerfile:{line_no} COPY --from={source!r} must reference a declared "
+                    f"digest-pinned stage alias (known: {sorted(declared_stages)!r})",
+                )
+    run_match = RUN_INSTRUCTION_RE.match(instruction)
+    if run_match is not None:
+        for mount_match in RUN_MOUNT_FLAG_RE.finditer(run_match.group("rest")):
+            spec = mount_match.group("spec")
+            for field in next(csv.reader([spec])):
+                key, sep, value = field.partition("=")
+                if sep and key.strip().lower() == "from":
+                    source = value.strip("\"'")
+                    if source.lower() not in declared_stages:
+                        errors.append(
+                            f"Dockerfile:{line_no} RUN --mount from={source!r} must reference "
+                            f"a declared stage alias (known: {sorted(declared_stages)!r})",
+                        )
+    return errors
 
-    stages = _parse_from_stages(text)
-    assert len(stages) >= EXPECTED_MIN_STAGES, f"expected multi-stage Dockerfile, got {stages!r}"
 
-    pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
-    expected_uv = str(pyproject["tool"]["uv"]["required-version"]).removeprefix("==").strip()
+def _validate_runtime_stage(
+    dockerfile_text: str,
+    runtime_start: int,
+) -> list[str]:
+    """Validate runtime stage Python 3.15, apk cleanup, `/opt/venv` copy, labels, and user.
 
-    wolfi_digests: set[str] = set()
-    uv_stage_tags: list[str] = []
-    stage_names = [stage for _, _, stage, _ in stages]
-    assert "builder" in stage_names
-    assert stages[-1][2] == "runtime"
-
-    for line_no, ref, stage, prev_line in stages:
-        pin = PINNED_REF_RE.match(ref)
-        assert pin is not None, f"Dockerfile:{line_no} FROM {ref!r} must pin :tag@sha256:<64-hex>"
-        image = pin.group("image")
-        tag = pin.group("tag")
-        assert prev_line.startswith("#"), (
-            f"Dockerfile:{line_no} FROM {ref!r} must have an adjacent '# ...' tag comment"
-        )
-        assert tag in prev_line, (
-            f"Dockerfile:{line_no} comment {prev_line!r} must name tag {tag!r}"
-        )
-        if stage in {"builder", "runtime"}:
-            assert image == "cgr.dev/chainguard/wolfi-base"
-            assert tag == "latest"
-            wolfi_digests.add(pin.group("digest"))
-        elif image == "ghcr.io/astral-sh/uv":
-            uv_stage_tags.append(tag)
-
-    assert len(wolfi_digests) == 1, (
-        "builder and runtime stages must pin the same wolfi-base digest"
+    Returns:
+        List of validation error messages for the final `runtime` stage.
+    """
+    errors: list[str] = []
+    runtime_section = "\n".join(dockerfile_text.splitlines()[runtime_start:])
+    required_snippets = (
+        ("python-3.15-base", "runtime stage must install python-3.15-base"),
+        (
+            "COPY --from=builder --chown=0:0 /opt/venv /opt/venv",
+            "runtime stage must copy /opt/venv from builder owned by root (0:0)",
+        ),
+        ("/usr/bin/apk", "runtime stage must remove apk binary"),
+        ("/lib/apk", "runtime stage must remove apk database"),
+        ("/var/lib/db/sbom/py3-pip-wheel-*.spdx.json", "runtime stage must remove pip SBOM"),
+        ("USER 65532:65532", "runtime stage must run as non-root 65532:65532"),
+        ('ENTRYPOINT ["/opt/venv/bin/transect-firth"]', "runtime stage must set entrypoint"),
     )
-    assert uv_stage_tags == [expected_uv], (
-        f"Dockerfile uv stage tag {uv_stage_tags!r} must match pyproject.toml {expected_uv!r}"
-    )
-
-    # Final runtime stage assertions.
-    runtime_start = next(line_no for line_no, _, stage, _ in stages if stage == "runtime")
-    runtime_section = "\n".join(text.splitlines()[runtime_start:])
-    assert "python-3.15-base" in runtime_section
-    assert "COPY --from=builder /opt/venv /opt/venv" in runtime_section
-    copy_pos = runtime_section.index("COPY --from=builder /opt/venv /opt/venv")
-    label_pos = runtime_section.index("LABEL ")
-    assert copy_pos < label_pos, (
-        "LABEL must appear after COPY --from=builder so release labels do not bust apk cache"
-    )
-    for label_key in (
+    for snippet, message in required_snippets:
+        if snippet not in runtime_section:
+            errors.append(message)
+    if "COPY --from=builder --chown=0:0 /opt/venv /opt/venv" in runtime_section and (
+        "LABEL " in runtime_section
+    ):
+        copy_pos = runtime_section.index("COPY --from=builder --chown=0:0 /opt/venv /opt/venv")
+        label_pos = runtime_section.index("LABEL ")
+        if copy_pos >= label_pos:
+            errors.append("LABEL must appear after COPY --from=builder so apk cache stays shared")
+    required_labels = (
         "org.opencontainers.image.title=",
         "org.opencontainers.image.description=",
         "org.opencontainers.image.authors=",
@@ -200,12 +247,202 @@ def test_dockerfile_meets_multi_stage_wolfi_pinning_and_nonroot_contract() -> No
         "org.opencontainers.image.url=",
         "org.opencontainers.image.source=",
         "org.opencontainers.image.licenses=",
-    ):
-        assert label_key in runtime_section
-    assert "USER 65532:65532" in runtime_section
-    assert 'ENTRYPOINT ["/opt/venv/bin/transect-firth"]' in runtime_section
-    for forbidden in ("COPY . ", "COPY src", "COPY tests", "COPY .scratch", "COPY pyproject.toml"):
-        assert forbidden not in text
+    )
+    errors.extend(
+        f"runtime stage missing OCI label {label_key!r}"
+        for label_key in required_labels
+        if label_key not in runtime_section
+    )
+    if "chmod -R go-w /opt/venv" not in dockerfile_text:
+        errors.append("builder stage must strip group/other write permissions from /opt/venv")
+    forbidden_copies = (
+        "COPY . ",
+        "COPY src",
+        "COPY tests",
+        "COPY .scratch",
+        "COPY pyproject.toml",
+    )
+    errors.extend(
+        f"Dockerfile must not copy repo tree ({forbidden!r})"
+        for forbidden in forbidden_copies
+        if forbidden in dockerfile_text
+    )
+    return errors
+
+
+def _validate_from_instruction(
+    line_no: int,
+    ref: str,
+    stage: str | None,
+    prev_line: str,
+) -> tuple[list[str], str | None, str | None]:
+    """Validate one `FROM` instruction's digest pin and adjacent `# tag` comment.
+
+    Returns:
+        Tuple of `(errors, wolfi_digest_or_none, uv_tag_or_none)`.
+    """
+    pin = PINNED_REF_RE.match(ref)
+    if pin is None:
+        return ([f"Dockerfile:{line_no} FROM {ref!r} must pin :tag@sha256:<64-hex>"], None, None)
+
+    errors: list[str] = []
+    image, tag = pin.group("image"), pin.group("tag")
+    if not prev_line.startswith("#") or tag not in prev_line:
+        errors.append(f"Dockerfile:{line_no} FROM {ref!r} requires adjacent '# ... {tag}'")
+
+    wolfi_digest: str | None = None
+    uv_tag: str | None = None
+    if stage in {"builder", "runtime"}:
+        if image != "cgr.dev/chainguard/wolfi-base" or tag != "latest":
+            errors.append(f"stage {stage!r} must use wolfi-base:latest")
+        wolfi_digest = pin.group("digest")
+    elif image == "ghcr.io/astral-sh/uv":
+        uv_tag = tag
+    return (errors, wolfi_digest, uv_tag)
+
+
+def _validate_dockerfile_text(dockerfile_text: str, expected_uv: str) -> list[str]:
+    """Validate all Ticket 13 digest-pinning, stage-alias, and runtime Dockerfile invariants.
+
+    Returns:
+        List of validation error messages (empty when valid).
+    """
+    errors: list[str] = []
+    if "\r" in dockerfile_text:
+        errors.append("Dockerfile must use LF line endings")
+    if not dockerfile_text.endswith("\n"):
+        errors.append("Dockerfile must end with a trailing newline")
+    errors.extend(_validate_syntax_directives(dockerfile_text))
+
+    declared_stages: set[str] = set()
+    stages: list[tuple[int, str, str | None]] = []
+    wolfi_digests: set[str] = set()
+    uv_stage_tags: list[str] = []
+
+    for line_no, instruction, prev_line in _logical_dockerfile_instructions(dockerfile_text):
+        from_match = FROM_RE.match(instruction)
+        if from_match is None:
+            errors.extend(_validate_copy_and_mount_sources(line_no, instruction, declared_stages))
+            continue
+        ref, stage = from_match.group("ref"), from_match.group("stage")
+        stages.append((line_no, ref, stage))
+        from_errors, wolfi_digest, uv_tag = _validate_from_instruction(
+            line_no,
+            ref,
+            stage,
+            prev_line,
+        )
+        errors.extend(from_errors)
+        if wolfi_digest is not None:
+            wolfi_digests.add(wolfi_digest)
+        if uv_tag is not None:
+            uv_stage_tags.append(uv_tag)
+        if stage is not None:
+            declared_stages.add(stage.lower())
+
+    stage_checks = (
+        (
+            len(stages) >= EXPECTED_MIN_STAGES,
+            f"expected multi-stage Dockerfile, got {len(stages)} stage(s)",
+        ),
+        ("builder" in {stage for _, _, stage in stages}, "Dockerfile must define a 'builder'"),
+        (bool(stages) and stages[-1][2] == "runtime", "Dockerfile final stage must be 'runtime'"),
+        (
+            len(wolfi_digests) == 1,
+            "builder and runtime stages must pin the same wolfi-base digest",
+        ),
+        (
+            uv_stage_tags == [expected_uv],
+            f"Dockerfile uv stage tag {uv_stage_tags!r} must match pyproject.toml {expected_uv!r}",
+        ),
+    )
+    errors.extend(msg for ok, msg in stage_checks if not ok)
+
+    runtime_lines = [line_no for line_no, _, stage in stages if stage == "runtime"]
+    if runtime_lines:
+        errors.extend(_validate_runtime_stage(dockerfile_text, runtime_lines[-1]))
+    return errors
+
+
+def test_dockerfile_meets_multi_stage_wolfi_pinning_and_nonroot_contract() -> None:
+    """`Dockerfile` pins every stage/syntax/copy source, uses Wolfi Python 3.15, runs non-root."""
+    assert DOCKERFILE.is_file(), f"missing {DOCKERFILE}"
+    assert DOCKERIGNORE.is_file(), f"missing {DOCKERIGNORE}"
+    assert "*" in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+
+    pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    expected_uv = str(pyproject["tool"]["uv"]["required-version"]).removeprefix("==").strip()
+    errors = _validate_dockerfile_text(DOCKERFILE.read_text(encoding="utf-8"), expected_uv)
+    assert errors == [], "\n".join(errors)
+
+
+def test_dockerfile_validator_rejects_unpinned_syntax_copy_from_and_mounts() -> None:
+    """Negative controls prove floating `# syntax=`, external `COPY --from`, and mounts fail."""
+    healthy = DOCKERFILE.read_text(encoding="utf-8")
+    pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    expected_uv = str(pyproject["tool"]["uv"]["required-version"]).removeprefix("==").strip()
+    assert _validate_dockerfile_text(healthy, expected_uv) == []
+
+    # Digest-pinned syntax directive is allowed.
+    pinned_syntax = f"# syntax=docker/dockerfile:1.10@sha256:{'a' * 64}\n{healthy}"
+    assert _validate_dockerfile_text(pinned_syntax, expected_uv) == []
+
+    unpinned_runtime = re.sub(r"@sha256:[0-9a-f]{64}(\s+AS\s+runtime)", r"\1", healthy)
+    bad_cases: list[tuple[str, str, str]] = [
+        (
+            "floating-syntax",
+            f"# syntax=docker/dockerfile:1\n{healthy}",
+            "syntax directive",
+        ),
+        (
+            "tag-only-copy-from",
+            healthy.replace(
+                "COPY --from=uv /uv /usr/local/bin/uv",
+                "COPY --from=alpine:latest /etc/os-release /etc/os-release",
+            ),
+            "COPY --from='alpine:latest'",
+        ),
+        (
+            "external-uv-copy-from",
+            healthy.replace(
+                "COPY --from=uv /uv /usr/local/bin/uv",
+                f"COPY --from=ghcr.io/astral-sh/uv:{expected_uv} /uv /usr/local/bin/uv",
+            ),
+            "COPY --from=",
+        ),
+        (
+            "numeric-copy-from",
+            healthy.replace(
+                "COPY --from=uv /uv /usr/local/bin/uv",
+                "COPY --from=0 /uv /usr/local/bin/uv",
+            ),
+            "COPY --from='0'",
+        ),
+        (
+            "undeclared-stage-copy-from",
+            healthy.replace(
+                "COPY --from=uv /uv /usr/local/bin/uv",
+                "COPY --from=runtime /uv /usr/local/bin/uv",
+            ),
+            "COPY --from='runtime'",
+        ),
+        (
+            "unpinned-run-mount-from",
+            healthy + "RUN --mount=type=bind,from=alpine:latest,source=/,target=/mnt true\n",
+            "RUN --mount from='alpine:latest'",
+        ),
+        (
+            "unpinned-from-tag",
+            unpinned_runtime,
+            "must pin :tag@sha256:",
+        ),
+    ]
+    for label, mutated, expected_substring in bad_cases:
+        errs = _validate_dockerfile_text(mutated, expected_uv)
+        assert errs, f"negative control {label!r} unexpectedly passed validation"
+        assert any(expected_substring in err for err in errs), (
+            f"negative control {label!r} errors {errs!r} missing {expected_substring!r}"
+        )
 
 
 def test_justfile_exposes_image_and_image_smoke_outside_check() -> None:
@@ -286,30 +523,39 @@ Path({str(record_file)!r}).write_text(
 
 
 @pytest.mark.anyio
-async def test_build_supports_multi_platform_oci_layout_and_rejects_bad_inputs(
+async def test_build_supports_multi_platform_oci_layout_and_blocks_option_injection(
     tmp_path: Path,
 ) -> None:
-    """Multi-platform OCI layout export forwards explicit tags; bad inputs fail cleanly."""
+    """OCI export forwards tags, moves archive safely, and resists comma/quote injection."""
     record_file = tmp_path / "oci_record.json"
     fake_docker = _write_fake_docker(
         tmp_path / "bin",
         f"""
-import json, sys
+import csv, json, sys
 from pathlib import Path
 
-Path({str(record_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+args = sys.argv[1:]
+Path({str(record_file)!r}).write_text(json.dumps(args), encoding="utf-8")
+if "--output" in args:
+    spec = args[args.index("--output") + 1]
+    fields = next(csv.reader([spec]))
+    dest = next(f.split("=", 1)[1] for f in fields if f.startswith("dest="))
+    Path(dest).write_bytes(b"fake-oci-tarball")
 """,
     )
+    comma_tmpdir = tmp_path / "tmp,type=registry,push=true"
+    comma_tmpdir.mkdir()
     env = {
         "PATH": f"{fake_docker.parent}{os.pathsep}{os.environ.get('PATH', '')}",
         "UV_OFFLINE": "1",
+        "TMPDIR": str(comma_tmpdir),
     }
 
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
     wheel = dist_dir / "transect_firth-0.0.0-py3-none-any.whl"
     wheel.write_bytes(b"fake-wheel")
-    oci_dest = tmp_path / "out" / "image.tar"
+    oci_dest = tmp_path / "out" / 'image,type=registry,push=true,"quoted".tar'
 
     ok = await _run_container_script(
         "build",
@@ -325,6 +571,9 @@ Path({str(record_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8"
         extra_env=env,
     )
     assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert oci_dest.is_file()
+    assert oci_dest.read_bytes() == b"fake-oci-tarball"
+
     recorded_args: list[str] = json.loads(record_file.read_text(encoding="utf-8"))
     assert "--push" not in recorded_args
     assert "--load" not in recorded_args
@@ -333,8 +582,22 @@ Path({str(record_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8"
     assert recorded_args[recorded_args.index("--tag") + 1] == (
         "ghcr.io/biscuitbin/transect-firth:0.0.0"
     )
-    assert f"type=oci,dest={oci_dest}" in recorded_args
     assert recorded_args[recorded_args.index("--platform") + 1] == "linux/amd64,linux/arm64"
+
+    output_specs = [
+        recorded_args[idx + 1]
+        for idx, token in enumerate(recorded_args)
+        if token in {"--output", "-o"}
+    ]
+    assert len(output_specs) == 1
+    csv_fields = next(csv.reader([output_specs[0]]))
+    assert len(csv_fields) == EXPECTED_OCI_CSV_FIELDS, (
+        f"unexpected exporter fields: {csv_fields!r}"
+    )
+    assert csv_fields[0] == "type=oci"
+    assert csv_fields[1].startswith("dest=")
+    assert csv_fields[1].endswith("oci-layout.tar")
+    assert not any(field.startswith("push=") for field in csv_fields)
 
     # Unsupported platform is rejected.
     bad_plat = await _run_container_script(
@@ -670,3 +933,61 @@ Path({str(record_file)!r}).write_text(
     assert proc.returncode == 0, proc.stdout.decode() + proc.stderr.decode()
     recorded: dict[str, object] = json.loads(record_file.read_text(encoding="utf-8"))
     assert recorded["files"] == ["requirements.txt", "transect_firth-0.0.0-py3-none-any.whl"]
+
+
+@pytest.mark.anyio
+async def test_smoke_runtime_probe_still_fails_under_pythonoptimize_with_forbidden_artifact(
+    tmp_path: Path,
+) -> None:
+    """In-image hygiene probe uses explicit checks so `PYTHONOPTIMIZE=2` / `-O` cannot strip it."""
+    scenario_file, calls_file, env = _make_fake_smoke_docker(tmp_path)
+    _, base_inspect = _base_smoke_inspect()
+    scenario_file.write_text(
+        json.dumps({"inspect": base_inspect, "version_stdout": "transect-firth 0.0.0\n"}),
+        encoding="utf-8",
+    )
+
+    ok = await _run_container_script("smoke", "--image", "transect-firth:local", extra_env=env)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    probe_calls = [
+        json.loads(line)
+        for line in calls_file.read_text(encoding="utf-8").splitlines()
+        if "-c" in json.loads(line)
+    ]
+    assert len(probe_calls) == 1
+    probe_script = str(probe_calls[0][-1])
+    assert "assert " not in probe_script
+
+    forbidden_bin = tmp_path / "forbidden-bin"
+    forbidden_bin.mkdir()
+    for tool_name in ("apk", "pip"):
+        fake_tool = forbidden_bin / tool_name
+        fake_tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_tool.chmod(0o755)
+
+    probe_proc = await anyio.run_process(
+        [sys.executable, "-O", "-c", probe_script],
+        cwd=tmp_path,
+        env=_clean_env(
+            {
+                "PATH": f"{forbidden_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PYTHONOPTIMIZE": "2",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONNOUSERSITE": "1",
+                "PYTHONSAFEPATH": "1",
+                "PYTHONUNBUFFERED": "1",
+            },
+        ),
+        check=False,
+    )
+    stdout = probe_proc.stdout.decode("utf-8", errors="replace")
+    stderr = probe_proc.stderr.decode("utf-8", errors="replace")
+    assert probe_proc.returncode != 0
+    assert "__IMAGE_SMOKE_COMPLETE__" not in stdout
+    assert "forbidden tools on PATH" in stderr
+    assert "apk" in stderr
+    assert "pip" in stderr
+    assert "forbidden modules present in image" in stderr
+    assert "pytest" in stderr
+    assert "tach" in stderr
