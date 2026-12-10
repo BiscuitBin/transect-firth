@@ -237,6 +237,21 @@
       "extractVersionTemplate": "^(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)(?:\\.post[0-9]+)?$",
       "versioningTemplate": "pep440",
       "autoReplaceStringTemplate": "{{{indentation}}}allium_version = \"{{{newValue}}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Keep the tag comment above Dockerfile's ghcr.io/astral-sh/uv stage synchronized with its FROM tag.",
+      "managerFilePatterns": [
+        "/^Dockerfile$/"
+      ],
+      "matchStrings": [
+        "(?m)^# ghcr\\.io/astral-sh/uv tag: (?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "depNameTemplate": "ghcr.io/astral-sh/uv",
+      "depTypeTemplate": "dockerfile-tag-comment",
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "semver",
+      "autoReplaceStringTemplate": "# ghcr.io/astral-sh/uv tag: {{{newValue}}}"
     }
   ]
 }

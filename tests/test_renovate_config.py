@@ -929,6 +929,7 @@ def test_custom_manager_auto_replace_templates_round_trip() -> None:
         ("depTypeTemplate", "lychee-version", ".pre-commit-config.yaml"),
         ("depTypeTemplate", "taplo-version", "scripts/install_hooks.py"),
         ("depNameTemplate", "rust-just", ".github/actions/setup/action.yml"),
+        ("depTypeTemplate", "dockerfile-tag-comment", "Dockerfile"),
     )
     for key, selector, rel in targets:
         mgr = next(m for m in managers if m.get(key) == selector)
