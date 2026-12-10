@@ -55,6 +55,7 @@ FORBIDDEN_NON_PUBLISH_TOKEN_PATTERNS = (
     re.compile(r"\bgithub\.token\b", re.IGNORECASE),
 )
 REQUIRED_PUBLISH_IF_CLAUSES = (
+    "success()",
     "needs.verify.result == 'success'",
     "needs.check.result == 'success'",
     "needs.build-distributions.result == 'success'",
@@ -692,12 +693,53 @@ def _validate_publish_job(raw_publish: object) -> list[str]:
         for clause in REQUIRED_PUBLISH_IF_CLAUSES
         if clause not in job_if
     )
+    if "always()" in job_if:
+        errors.append("publish job 'if:' must use success(), never always()")
 
     steps = _as_step_list(job.get("steps"))
     if steps is None:
         return [*errors, "publish job must define a steps sequence"]
     errors.extend(_validate_publish_steps(steps))
     return errors
+
+
+def _validate_build_image_steps(raw_job: object) -> list[str]:
+    """Validate `build-image` disables BuildKit default attestations and smokes exact OCI output.
+
+    Returns:
+        Validation error messages for missing Buildx env flags or smoke steps.
+    """
+    img_job = _as_dict(raw_job)
+    img_steps = _as_step_list(img_job.get("steps")) if img_job is not None else None
+    if img_steps is None:
+        return ["release 'build-image' job must define a steps sequence"]
+
+    has_build = any(
+        "just image" in str(step.get("run", ""))
+        and "--oci-layout" in str(step.get("run", ""))
+        and (_as_dict(step.get("env")) or {}).get("BUILDX_NO_DEFAULT_ATTESTATIONS") == "1"
+        for step in img_steps
+    )
+    img_runs = "\n".join(str(step.get("run", "")) for step in img_steps)
+    checks = (
+        (
+            has_build,
+            (
+                "release 'build-image' job must invoke 'just image --oci-layout' with "
+                "BUILDX_NO_DEFAULT_ATTESTATIONS: '1'"
+            ),
+        ),
+        (
+            "export-docker-load" in img_runs
+            and "docker load -i" in img_runs
+            and "just image-smoke" in img_runs,
+            (
+                "release 'build-image' job must export each platform from the verified OCI tar "
+                "to 'docker load' and run 'just image-smoke'"
+            ),
+        ),
+    )
+    return [msg for ok, msg in checks if not ok]
 
 
 def _validate_release_workflow_text(text: str) -> list[str]:
@@ -780,15 +822,7 @@ def _validate_release_workflow_text(text: str) -> list[str]:
     ):
         errors.append("release 'build-distributions' job must run 'just wheel-smoke --dist-dir'")
 
-    img_job = _as_dict(jobs.get("build-image"))
-    img_runs = (
-        "\n".join(str(step.get("run", "")) for step in (_as_step_list(img_job.get("steps")) or []))
-        if img_job is not None
-        else ""
-    )
-    if "just image" not in img_runs or "just image-smoke" not in img_runs:
-        errors.append("release 'build-image' job must invoke 'just image' and 'just image-smoke'")
-
+    errors.extend(_validate_build_image_steps(jobs.get("build-image")))
     errors.extend(_validate_publish_job(jobs.get("publish")))
     return errors
 
@@ -870,6 +904,25 @@ def _release_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
         (
             "publish-drop-guards-output",
             healthy.replace("needs.guards.outputs.publish == 'true'", "true"),
+        ),
+        (
+            "publish-uses-always",
+            healthy.replace("      success()\n", "      always()\n", 1),
+        ),
+        (
+            "drop-buildx-no-default-attestations",
+            healthy.replace("          BUILDX_NO_DEFAULT_ATTESTATIONS: '1'\n", ""),
+        ),
+        (
+            "checkout-dynamic-ref",
+            healthy.replace(
+                "          persist-credentials: false\n",
+                (
+                    "          ref: ${{ needs.verify.outputs.commit }}\n"
+                    "          persist-credentials: false\n"
+                ),
+                1,
+            ),
         ),
         (
             "publish-drop-create-storage-record-false",
@@ -1359,6 +1412,62 @@ async def test_verify_oci_image_rejects_platform_drift_corruption_and_unsafe_tar
     evil_res = await _run_verify("oci-image", "--oci-tar", str(evil_tar))
     assert evil_res.returncode != 0
     assert "unsafe" in evil_res.stderr
+
+
+@pytest.mark.anyio
+async def test_export_docker_load_produces_valid_single_platform_docker_tar(
+    tmp_path: Path,
+) -> None:
+    """`export-docker-load` extracts one platform with `manifest.json` and matching blobs."""
+    oci_dir = tmp_path / "oci"
+    _build_oci_layout(oci_dir)
+    oci_tar = tmp_path / "oci-image.tar"
+    _tar_directory(oci_dir, oci_tar)
+    out_tar = tmp_path / "arm64.tar"
+
+    res = await _run_verify(
+        "export-docker-load",
+        "--oci-tar",
+        str(oci_tar),
+        "--platform",
+        "linux/arm64",
+        "--tag",
+        "transect-firth:smoke-arm64",
+        "--out-tar",
+        str(out_tar),
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert out_tar.is_file()
+
+    with tarfile.open(out_tar, "r") as archive:
+        names = set(archive.getnames())
+        assert "manifest.json" in names
+        manifest_file = archive.extractfile("manifest.json")
+        assert manifest_file is not None
+        entries = json.loads(manifest_file.read().decode("utf-8"))
+        assert len(entries) == 1
+        assert entries[0]["RepoTags"] == ["transect-firth:smoke-arm64"]
+        assert entries[0]["Config"] in names
+        assert entries[0]["Layers"]
+        assert all(layer in names for layer in entries[0]["Layers"])
+        config_file = archive.extractfile(entries[0]["Config"])
+        assert config_file is not None
+        config = json.loads(config_file.read().decode("utf-8"))
+        assert config["os"] == "linux"
+        assert config["architecture"] == "arm64"
+
+    bad = await _run_verify(
+        "export-docker-load",
+        "--oci-tar",
+        str(oci_tar),
+        "--platform",
+        "linux/386",
+        "--tag",
+        "transect-firth:bad",
+        "--out-tar",
+        str(tmp_path / "bad.tar"),
+    )
+    assert bad.returncode != 0
 
 
 @pytest.mark.anyio

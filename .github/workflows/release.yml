@@ -258,6 +258,7 @@ jobs:
           platforms: arm64
           cache-image: false
       - name: Set up Docker Buildx
+        id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=docker.io/moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
@@ -265,17 +266,17 @@ jobs:
       - name: Build multi-arch container image from verified wheel
         shell: bash
         env:
+          BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
           OCI_TAR: ${{ runner.temp }}/oci-image.tar
-          VERSION: ${{ needs.verify.outputs.version }}
-          COMMIT: ${{ needs.verify.outputs.commit }}
+          BUILDER_NAME: ${{ steps.buildx.outputs.name }}
         run: |
           set -euo pipefail
-          just image
-      - name: Smoke-test container image
-        shell: bash
-        run: |
-          set -euo pipefail
-          just image-smoke
+          just image \
+            --dist-dir dist \
+            --platform linux/amd64,linux/arm64 \
+            --oci-layout "$OCI_TAR" \
+            --builder "$BUILDER_NAME" \
+            --no-cache
       - name: Verify multi-arch OCI image layout, platform count, and digests
         id: oci
         shell: bash
@@ -287,6 +288,31 @@ jobs:
             --oci-tar "$OCI_TAR" \
             --expected-platforms linux/amd64,linux/arm64 \
             --github-output "$GITHUB_OUTPUT"
+      - name: Smoke-test linux/amd64 and linux/arm64 images from verified OCI layout
+        shell: bash
+        env:
+          OCI_TAR: ${{ runner.temp }}/oci-image.tar
+          WHEEL_NAME: ${{ needs.build-distributions.outputs.wheel_name }}
+          SMOKE_DIR: ${{ runner.temp }}/smoke-images
+        run: |
+          set -euo pipefail
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+          for platform in linux/amd64 linux/arm64; do
+            arch=${platform#linux/}
+            smoke_tag="transect-firth:release-smoke-${arch}"
+            smoke_tar="${SMOKE_DIR}/${arch}.tar"
+            uv run --no-project --python 3.15 python -I scripts/verify_release.py export-docker-load \
+              --oci-tar "$OCI_TAR" \
+              --platform "$platform" \
+              --tag "$smoke_tag" \
+              --out-tar "$smoke_tar"
+            docker load -i "$smoke_tar"
+            just image-smoke \
+              --image "$smoke_tag" \
+              --platform "$platform" \
+              --wheel "dist/${WHEEL_NAME}"
+          done
       - name: Upload smoke-tested OCI image archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -376,7 +402,7 @@ jobs:
     name: publish
     needs: [verify, check, build-distributions, build-image, guards]
     if: >-
-      always()
+      success()
       && needs.verify.result == 'success'
       && needs.check.result == 'success'
       && needs.build-distributions.result == 'success'
@@ -478,7 +504,7 @@ jobs:
           printf '%s  %s\n' "$OCI_TAR_SHA256" "oci-image/oci-image.tar" | sha256sum --check --strict -
           rm -rf "$OCI_DIR"
           mkdir -p "$OCI_DIR"
-          tar -xf oci-image/oci-image.tar -C "$OCI_DIR"
+          tar --no-same-owner --no-same-permissions -xf oci-image/oci-image.tar -C "$OCI_DIR"
           actual_digest=$(jq -r '.manifests[0].digest // empty' "$OCI_DIR/index.json")
           if [ "$actual_digest" != "$EXPECTED_IMAGE_DIGEST" ]; then
             echo "::error::Extracted OCI index digest ${actual_digest} != expected ${EXPECTED_IMAGE_DIGEST}"

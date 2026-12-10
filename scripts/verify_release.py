@@ -5,6 +5,7 @@
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import re
@@ -1007,11 +1008,115 @@ def _cmd_summary(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_docker_load_tar(
+    oci_dir: Path,
+    manifest_digest: str,
+    *,
+    tag: str,
+    out_tar: Path,
+) -> None:
+    """Pack one verified OCI platform manifest into a Docker `docker load` tarball.
+
+    Raises:
+        ReleaseVerifyError: If the manifest lacks a config or layer list.
+    """
+    manifest_path = oci_dir / "blobs" / "sha256" / manifest_digest.removeprefix("sha256:")
+    manifest = _read_json_object(manifest_path, label="platform manifest")
+    config = manifest.get("config")
+    layers = manifest.get("layers")
+    if not isinstance(config, dict) or not isinstance(layers, list) or not layers:
+        msg = f"manifest {manifest_digest} is missing config or layers"
+        raise ReleaseVerifyError(msg)
+
+    config_hex = str(config["digest"]).removeprefix("sha256:")
+    config_arc = f"blobs/sha256/{config_hex}"
+    layer_arcs: list[str] = []
+    for raw_layer in layers:
+        if not isinstance(raw_layer, dict):
+            msg = f"manifest {manifest_digest} contains non-object layer entry"
+            raise ReleaseVerifyError(msg)
+        layer_hex = str(raw_layer["digest"]).removeprefix("sha256:")
+        layer_arcs.append(f"blobs/sha256/{layer_hex}")
+
+    docker_manifest = json.dumps(
+        [{"Config": config_arc, "RepoTags": [tag], "Layers": layer_arcs}],
+        sort_keys=True,
+    ).encode("utf-8")
+
+    out_tar.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(out_tar, "w") as archive:
+        manifest_info = tarfile.TarInfo(name="manifest.json")
+        manifest_info.size = len(docker_manifest)
+        manifest_info.mode = 0o644
+        archive.addfile(manifest_info, io.BytesIO(docker_manifest))
+        for rel in (config_arc, *layer_arcs):
+            archive.add(oci_dir / rel, arcname=rel, recursive=False)
+
+
+def _cmd_export_docker_load(args: argparse.Namespace) -> int:
+    """Export one verified platform from a multi-arch OCI tarball into a `docker load` tarball.
+
+    Returns:
+        Zero on success.
+
+    Raises:
+        ReleaseVerifyError: If the OCI archive is invalid or lacks the requested platform.
+    """
+    tar_path = Path(args.oci_tar).resolve()
+    if not tar_path.is_file():
+        msg = f"OCI tar archive does not exist: {tar_path}"
+        raise ReleaseVerifyError(msg)
+    expected_platforms = tuple(
+        part.strip() for part in args.expected_platforms.split(",") if part.strip()
+    )
+    if args.platform not in expected_platforms:
+        msg = f"requested platform {args.platform!r} is not in {list(expected_platforms)}"
+        raise ReleaseVerifyError(msg)
+
+    with tempfile.TemporaryDirectory(prefix="transect-firth-docker-load-") as tmp:
+        extract_dir = Path(tmp)
+        _safe_extract_oci_tar(tar_path, extract_dir)
+        inspection = _inspect_oci_layout_dir(extract_dir, expected_platforms=expected_platforms)
+        manifest_digest = inspection.platform_digests[args.platform]
+        out_tar = Path(args.out_tar).resolve()
+        _write_docker_load_tar(extract_dir, manifest_digest, tag=args.tag, out_tar=out_tar)
+
+    sys.stdout.write(
+        f"verify_release export-docker-load: {args.platform} ({manifest_digest}) -> "
+        f"{args.out_tar} (tag {args.tag})\n",
+    )
+    return 0
+
+
+def _add_summary_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Register the `summary` subcommand and its arguments on `sub`."""
+    sum_p = sub.add_parser("summary", help="Verify final artefact counts and write summary.")
+    sum_p.add_argument("--image-name", default=DEFAULT_IMAGE_NAME)
+    sum_p.add_argument("--version", required=True)
+    sum_p.add_argument("--commit", required=True)
+    sum_p.add_argument("--ref", required=True)
+    sum_p.add_argument("--publish", required=True)
+    sum_p.add_argument("--main-status", required=True)
+    sum_p.add_argument("--changelog-status", required=True)
+    sum_p.add_argument("--dist-count", type=int, required=True)
+    sum_p.add_argument("--platform-count", type=int, required=True)
+    sum_p.add_argument("--wheel-name", required=True)
+    sum_p.add_argument("--wheel-sha256", required=True)
+    sum_p.add_argument("--sdist-name", required=True)
+    sum_p.add_argument("--sdist-sha256", required=True)
+    sum_p.add_argument("--image-digest", required=True)
+    sum_p.add_argument("--amd64-digest", required=True)
+    sum_p.add_argument("--arm64-digest", required=True)
+    sum_p.add_argument("--step-summary")
+    sum_p.add_argument("--github-output")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for `scripts/verify_release.py`.
 
     Returns:
-        Configured `ArgumentParser` with `verify`, `dist`, `oci-image`, and `summary` commands.
+        Configured `ArgumentParser` with `verify`, `dist`, `oci-image`, `export-docker-load`,
+        and `summary` commands.
     """
     parser = argparse.ArgumentParser(
         description="Verify release triggers, guards, artefact counts, and dry-run summary.",
@@ -1044,26 +1149,17 @@ def _build_parser() -> argparse.ArgumentParser:
     oci_p.add_argument("--expected-digest")
     oci_p.add_argument("--github-output")
 
-    sum_p = sub.add_parser("summary", help="Verify final artefact counts and write summary.")
-    sum_p.add_argument("--image-name", default=DEFAULT_IMAGE_NAME)
-    sum_p.add_argument("--version", required=True)
-    sum_p.add_argument("--commit", required=True)
-    sum_p.add_argument("--ref", required=True)
-    sum_p.add_argument("--publish", required=True)
-    sum_p.add_argument("--main-status", required=True)
-    sum_p.add_argument("--changelog-status", required=True)
-    sum_p.add_argument("--dist-count", type=int, required=True)
-    sum_p.add_argument("--platform-count", type=int, required=True)
-    sum_p.add_argument("--wheel-name", required=True)
-    sum_p.add_argument("--wheel-sha256", required=True)
-    sum_p.add_argument("--sdist-name", required=True)
-    sum_p.add_argument("--sdist-sha256", required=True)
-    sum_p.add_argument("--image-digest", required=True)
-    sum_p.add_argument("--amd64-digest", required=True)
-    sum_p.add_argument("--arm64-digest", required=True)
-    sum_p.add_argument("--step-summary")
-    sum_p.add_argument("--github-output")
+    exp_p = sub.add_parser(
+        "export-docker-load",
+        help="Export one verified platform from a multi-arch OCI tar for `docker load`.",
+    )
+    exp_p.add_argument("--oci-tar", required=True)
+    exp_p.add_argument("--platform", required=True)
+    exp_p.add_argument("--tag", required=True)
+    exp_p.add_argument("--out-tar", required=True)
+    exp_p.add_argument("--expected-platforms", default=",".join(DEFAULT_PLATFORMS))
 
+    _add_summary_subparser(sub)
     return parser
 
 
@@ -1078,6 +1174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "verify": _cmd_verify,
         "dist": _cmd_dist,
         "oci-image": _cmd_oci_image,
+        "export-docker-load": _cmd_export_docker_load,
         "summary": _cmd_summary,
     }
     try:
