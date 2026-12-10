@@ -88,6 +88,7 @@ REQUIRED_PACKAGE_FILES: frozenset[str] = frozenset(
     }
 )
 DEV_ONLY_MODULES: tuple[str, ...] = (
+    "alliumpy",
     "anyio",
     "coverage",
     "mypy",
