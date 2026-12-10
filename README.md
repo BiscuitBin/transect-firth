@@ -39,6 +39,7 @@ Run `just --list` to see all available recipes.
 - [CHANGELOG.md](CHANGELOG.md) — notable changes recorded in Keep a Changelog format
 - [docs/terminology.md](docs/terminology.md) — domain vocabulary shared with Transect
 - [docs/decisions/README.md](docs/decisions/README.md) — architecture and tooling decision records
+- [docs/release.md](docs/release.md) — release dry-run and publishing runbook
 - [AGENTS.md](AGENTS.md) — instructions for coding agents
 
 ## License

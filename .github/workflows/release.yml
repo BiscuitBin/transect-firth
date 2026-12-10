@@ -1,0 +1,676 @@
+name: Release
+
+on:
+  push:
+    # Final semantic version tags only; no branch push starts a publishing run.
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: >-
+          Publish release artefacts (defaults to false; on-demand runs are
+          dry-run only — push a v<major>.<minor>.<patch> tag on main to release)
+        type: boolean
+        default: false
+        required: false
+
+# Deny all token scopes by default; every non-publish job requests only
+# `contents: read`, and `publish` is the sole job holding write scopes.
+permissions: {}
+
+# Never cancel an in-progress or queued release run. Tag pushes serialize on a
+# single group so two publishes never overlap; dry runs isolate by run_id so
+# they never block or cancel a release.
+concurrency:
+  group: >-
+    release-${{ github.event_name == 'push' && github.ref_type == 'tag' && 'publish' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/biscuitbin/transect-firth
+  CRANE_IMAGE: gcr.io/go-containerregistry/crane:v0.22.1@sha256:1f968817b95790bed063f71175aa6b8ff879fa17064020415f3e18bb6e6a36e1
+
+jobs:
+  # Fast pre-flight gate: validate trigger mode, version tag format, package
+  # version match, `origin/main` ancestry, and dated `CHANGELOG.md` section
+  # before running full checks and builds.
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.verify.outputs.publish }}
+      is_dry_run: ${{ steps.verify.outputs.is_dry_run }}
+      version: ${{ steps.verify.outputs.version }}
+      tag: ${{ steps.verify.outputs.tag }}
+      commit: ${{ steps.verify.outputs.commit }}
+      short_sha: ${{ steps.verify.outputs.short_sha }}
+      main_status: ${{ steps.verify.outputs.main_status }}
+      changelog_status: ${{ steps.verify.outputs.changelog_status }}
+      notes_sha256: ${{ steps.verify.outputs.notes_sha256 }}
+    steps:
+      - name: Check out repository with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up pinned uv and just without caches
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.15'
+          cache: 'false'
+          initialize: 'false'
+      - name: Verify trigger mode, tag, main ancestry, and changelog
+        id: verify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          RELEASE_PUBLISH_ENABLED: ${{ vars.RELEASE_PUBLISH_ENABLED }}
+          COMMIT_SHA: ${{ github.sha }}
+          NOTES_PATH: ${{ runner.temp }}/release-notes.md
+        run: |
+          set -euo pipefail
+          uv run --no-project --python 3.15 python -I scripts/verify_release.py verify \
+            --event-name="$EVENT_NAME" \
+            --ref-type="$REF_TYPE" \
+            --ref="$REF" \
+            --ref-name="$REF_NAME" \
+            --publish-input="$PUBLISH_INPUT" \
+            --publish-enabled="$RELEASE_PUBLISH_ENABLED" \
+            --commit="$COMMIT_SHA" \
+            --main-ref=origin/main \
+            --write-notes="$NOTES_PATH" \
+            --github-output="$GITHUB_OUTPUT"
+      - name: Upload verified release notes
+        if: steps.verify.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  # Run the full offline repository check suite on the exact verified commit
+  # with Actions caches disabled.
+  check:
+    name: check
+    needs: [verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out verified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Confirm checkout matches verified commit
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VERIFIED_COMMIT"
+      - name: Set up toolchain and worktree without caches
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.15'
+          cache: 'false'
+          initialize: 'true'
+      - name: Run full check
+        shell: bash
+        run: just check
+
+  # Build and smoke-test the wheel, source distribution, and multi-arch
+  # (linux/amd64, linux/arm64) container image in a single read-only job without
+  # Actions caches. On dry runs all artefacts stay ephemeral in runner.temp and
+  # nothing is uploaded to GitHub Actions; on verified publish tags the exact
+  # smoked artefacts are uploaded so `publish` pushes them without rebuilding.
+  build-and-smoke:
+    name: build-and-smoke
+    needs: [verify, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      wheel_name: ${{ steps.dist.outputs.wheel_name }}
+      wheel_sha256: ${{ steps.dist.outputs.wheel_sha256 }}
+      sdist_name: ${{ steps.dist.outputs.sdist_name }}
+      sdist_sha256: ${{ steps.dist.outputs.sdist_sha256 }}
+      dist_count: ${{ steps.dist.outputs.dist_count }}
+      image_digest: ${{ steps.oci.outputs.image_digest }}
+      amd64_digest: ${{ steps.oci.outputs.amd64_digest }}
+      arm64_digest: ${{ steps.oci.outputs.arm64_digest }}
+      platform_count: ${{ steps.oci.outputs.platform_count }}
+      oci_tar_sha256: ${{ steps.oci.outputs.oci_tar_sha256 }}
+    steps:
+      - name: Check out verified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Confirm checkout matches verified commit
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VERIFIED_COMMIT"
+      - name: Set up pinned uv and just without caches
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.15'
+          cache: 'false'
+          initialize: 'false'
+      - name: Build wheel and source distribution
+        shell: bash
+        env:
+          DIST_DIR: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+          uv build --no-create-gitignore --out-dir "$DIST_DIR"
+          ls -la "$DIST_DIR"
+          sha256sum "$DIST_DIR"/*
+      - name: Sync locked environment for offline wheel smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --locked
+      - name: Verify distribution artefact count, filenames, and digests
+        id: dist
+        shell: bash
+        env:
+          DIST_DIR: ${{ runner.temp }}/dist
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          uv run --frozen python -I scripts/verify_release.py dist \
+            --dist-dir "$DIST_DIR" \
+            --expected-version "$EXPECTED_VERSION" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Smoke-test exact built distributions
+        shell: bash
+        env:
+          DIST_DIR: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          just wheel-smoke --dist-dir "$DIST_DIR"
+      - name: Set up QEMU for arm64 image build and smoke
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=docker.io/moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+          cache-binary: false
+      - name: Build multi-arch container image from verified wheel
+        shell: bash
+        env:
+          BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
+          DIST_DIR: ${{ runner.temp }}/dist
+          OCI_TAR: ${{ runner.temp }}/oci-image.tar
+          BUILDER_NAME: ${{ steps.buildx.outputs.name }}
+        run: |
+          set -euo pipefail
+          just image \
+            --dist-dir "$DIST_DIR" \
+            --platform linux/amd64,linux/arm64 \
+            --oci-layout "$OCI_TAR" \
+            --builder "$BUILDER_NAME" \
+            --no-cache
+      - name: Verify multi-arch OCI image layout, platform count, and digests
+        id: oci
+        shell: bash
+        env:
+          OCI_TAR: ${{ runner.temp }}/oci-image.tar
+        run: |
+          set -euo pipefail
+          uv run --frozen python -I scripts/verify_release.py oci-image \
+            --oci-tar "$OCI_TAR" \
+            --expected-platforms linux/amd64,linux/arm64 \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Smoke-test linux/amd64 and linux/arm64 images from verified OCI layout
+        shell: bash
+        env:
+          DIST_DIR: ${{ runner.temp }}/dist
+          OCI_TAR: ${{ runner.temp }}/oci-image.tar
+          WHEEL_NAME: ${{ steps.dist.outputs.wheel_name }}
+          SMOKE_DIR: ${{ runner.temp }}/smoke-images
+        run: |
+          set -euo pipefail
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+          for platform in linux/amd64 linux/arm64; do
+            arch=${platform#linux/}
+            smoke_tag="transect-firth:release-smoke-${arch}"
+            smoke_tar="${SMOKE_DIR}/${arch}.tar"
+            uv run --frozen python -I scripts/verify_release.py export-docker-load \
+              --oci-tar "$OCI_TAR" \
+              --platform "$platform" \
+              --tag "$smoke_tag" \
+              --out-tar "$smoke_tar"
+            docker load -i "$smoke_tar"
+            just image-smoke \
+              --image "$smoke_tag" \
+              --platform "$platform" \
+              --wheel "${DIST_DIR}/${WHEEL_NAME}"
+          done
+      - name: Upload smoke-tested distributions for verified release publish
+        if: needs.verify.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload smoke-tested OCI image archive for verified release publish
+        if: needs.verify.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oci-image
+          path: ${{ runner.temp }}/oci-image.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  # Final read-only guard: verify total artefact counts and digests across all
+  # build outputs, and on dry runs list the exact attestation subjects and
+  # digests in the run summary without writing to GitHub's attestation store.
+  guards:
+    name: guards
+    needs: [verify, check, build-and-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.summary.outputs.publish }}
+    steps:
+      - name: Check out verified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Confirm checkout matches verified commit
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VERIFIED_COMMIT"
+      - name: Set up pinned uv and just without caches
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.15'
+          cache: 'false'
+          initialize: 'false'
+      - name: Verify final artefact counts and write dry-run attestation summary
+        id: summary
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          REF: ${{ github.ref }}
+          PUBLISH: ${{ needs.verify.outputs.publish }}
+          MAIN_STATUS: ${{ needs.verify.outputs.main_status }}
+          CHANGELOG_STATUS: ${{ needs.verify.outputs.changelog_status }}
+          DIST_COUNT: ${{ needs.build-and-smoke.outputs.dist_count }}
+          PLATFORM_COUNT: ${{ needs.build-and-smoke.outputs.platform_count }}
+          WHEEL_NAME: ${{ needs.build-and-smoke.outputs.wheel_name }}
+          WHEEL_SHA256: ${{ needs.build-and-smoke.outputs.wheel_sha256 }}
+          SDIST_NAME: ${{ needs.build-and-smoke.outputs.sdist_name }}
+          SDIST_SHA256: ${{ needs.build-and-smoke.outputs.sdist_sha256 }}
+          IMAGE_DIGEST: ${{ needs.build-and-smoke.outputs.image_digest }}
+          AMD64_DIGEST: ${{ needs.build-and-smoke.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ needs.build-and-smoke.outputs.arm64_digest }}
+        run: |
+          set -euo pipefail
+          uv run --no-project --python 3.15 python -I scripts/verify_release.py summary \
+            --image-name "$IMAGE" \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --ref "$REF" \
+            --publish "$PUBLISH" \
+            --main-status "$MAIN_STATUS" \
+            --changelog-status "$CHANGELOG_STATUS" \
+            --dist-count "$DIST_COUNT" \
+            --platform-count "$PLATFORM_COUNT" \
+            --wheel-name "$WHEEL_NAME" \
+            --wheel-sha256 "$WHEEL_SHA256" \
+            --sdist-name "$SDIST_NAME" \
+            --sdist-sha256 "$SDIST_SHA256" \
+            --image-digest "$IMAGE_DIGEST" \
+            --amd64-digest "$AMD64_DIGEST" \
+            --arm64-digest "$ARM64_DIGEST" \
+            --step-summary "$GITHUB_STEP_SUMMARY" \
+            --github-output "$GITHUB_OUTPUT"
+
+  # Sole job holding write permissions and targeting the protected `release`
+  # environment. Cannot run in a dry run (or on any workflow_dispatch, fork, or
+  # non-tag event), and cannot be scheduled (preventing auto-creation of an
+  # unprotected `release` environment) until the maintainer sets repository
+  # variable `RELEASE_PUBLISH_ENABLED=true` after configuring the protected
+  # `release` environment and `v*` tag protection ruleset.
+  publish:
+    name: publish
+    needs: [verify, check, build-and-smoke, guards]
+    if: >-
+      success()
+      && github.repository == 'BiscuitBin/transect-firth'
+      && vars.RELEASE_PUBLISH_ENABLED == 'true'
+      && needs.verify.result == 'success'
+      && needs.check.result == 'success'
+      && needs.build-and-smoke.result == 'success'
+      && needs.guards.result == 'success'
+      && github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.verify.outputs.publish == 'true'
+      && needs.guards.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: release
+    permissions:
+      packages: write
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Re-check tag points to verified commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if [ "$TAG" != "v${VERSION}" ]; then
+            echo "::error::Tag ${TAG} disagrees with version ${VERSION}; refusing to publish"
+            exit 1
+          fi
+          ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')
+          read -r kind sha <<< "$ref"
+          depth=0
+          while [ "$kind" = "tag" ]; do
+            depth=$((depth + 1))
+            if [ "$depth" -gt 5 ]; then
+              echo "::error::Tag ${TAG} dereference exceeded limit"
+              exit 1
+            fi
+            nested=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.type + " " + .object.sha')
+            read -r kind sha <<< "$nested"
+          done
+          if [ "$kind" != "commit" ] || [ "$sha" != "$VERIFIED_COMMIT" ]; then
+            echo "::error::Tag ${TAG} now names ${kind}:${sha}, expected commit:${VERIFIED_COMMIT}; refusing to publish"
+            exit 1
+          fi
+          echo "Tag ${TAG} still names verified commit ${VERIFIED_COMMIT}"
+
+      - name: Download smoke-tested distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Download smoke-tested OCI image archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oci-image
+          path: oci-image
+
+      - name: Download verified release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: release-notes
+
+      - name: Verify downloaded artefact counts and SHA-256 digests
+        shell: bash
+        env:
+          WHEEL_NAME: ${{ needs.build-and-smoke.outputs.wheel_name }}
+          WHEEL_SHA256: ${{ needs.build-and-smoke.outputs.wheel_sha256 }}
+          SDIST_NAME: ${{ needs.build-and-smoke.outputs.sdist_name }}
+          SDIST_SHA256: ${{ needs.build-and-smoke.outputs.sdist_sha256 }}
+          NOTES_SHA256: ${{ needs.verify.outputs.notes_sha256 }}
+          OCI_TAR_SHA256: ${{ needs.build-and-smoke.outputs.oci_tar_sha256 }}
+          EXPECTED_IMAGE_DIGEST: ${{ needs.build-and-smoke.outputs.image_digest }}
+          OCI_DIR: ${{ runner.temp }}/oci-image
+        run: |
+          set -euo pipefail
+          if [ -n "$(find dist -mindepth 1 ! -type f)" ]; then
+            echo "::error::dist/ contains non-file entries"
+            exit 1
+          fi
+          dist_count=$(find dist -mindepth 1 -type f | wc -l)
+          if [ "$dist_count" -ne 2 ]; then
+            echo "::error::dist/ contains ${dist_count} files, expected 2"
+            exit 1
+          fi
+          printf '%s  %s\n' "$WHEEL_SHA256" "dist/$WHEEL_NAME" | sha256sum --check --strict -
+          printf '%s  %s\n' "$SDIST_SHA256" "dist/$SDIST_NAME" | sha256sum --check --strict -
+          if [ ! -s release-notes/release-notes.md ]; then
+            echo "::error::release-notes/release-notes.md is empty"
+            exit 1
+          fi
+          printf '%s  %s\n' "$NOTES_SHA256" "release-notes/release-notes.md" | sha256sum --check --strict -
+          printf '%s  %s\n' "$OCI_TAR_SHA256" "oci-image/oci-image.tar" | sha256sum --check --strict -
+          rm -rf "$OCI_DIR"
+          mkdir -p "$OCI_DIR"
+          tar --no-same-owner --no-same-permissions -xf oci-image/oci-image.tar -C "$OCI_DIR"
+          actual_digest=$(jq -r '.manifests[0].digest // empty' "$OCI_DIR/index.json")
+          if [ "$actual_digest" != "$EXPECTED_IMAGE_DIGEST" ]; then
+            echo "::error::Extracted OCI index digest ${actual_digest} != expected ${EXPECTED_IMAGE_DIGEST}"
+            exit 1
+          fi
+
+      - name: Refuse to overwrite existing GHCR image tag or GitHub release
+        shell: bash
+        env:
+          ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHORT_SHA: ${{ needs.verify.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          image_repo=${IMAGE#ghcr.io/}
+          bearer=$(curl -fsS -u "${ACTOR}:${GH_TOKEN}" \
+            "https://ghcr.io/token?scope=repository:${image_repo}:pull&service=ghcr.io" \
+            | jq -r '.token // empty')
+          if [ -z "$bearer" ]; then
+            echo "::error::Failed to obtain GHCR bearer token for ${image_repo}; refusing to publish"
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "$bearer"
+          for ghcr_tag in "$VERSION" "sha-${SHORT_SHA}"; do
+            ghcr_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${bearer}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/${image_repo}/manifests/${ghcr_tag}")
+            case "$ghcr_code" in
+              404) echo "${IMAGE}:${ghcr_tag} is absent on GHCR (HTTP 404)" ;;
+              200) echo "::error::${IMAGE}:${ghcr_tag} already exists on GHCR; bump the version"; exit 1 ;;
+              *) echo "::error::Cannot confirm whether ${IMAGE}:${ghcr_tag} exists on GHCR (HTTP ${ghcr_code}); refusing to publish"; exit 1 ;;
+            esac
+          done
+          unset bearer
+
+          release_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+          case "$release_code" in
+            404) echo "Published GitHub release ${TAG} is absent (HTTP 404)" ;;
+            200) echo "::error::GitHub release ${TAG} already exists; bump the version"; exit 1 ;;
+            *) echo "::error::Cannot confirm whether GitHub release ${TAG} exists (HTTP ${release_code}); refusing to publish"; exit 1 ;;
+          esac
+
+          existing_matching=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" \
+            | jq --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | length')
+          if [ "${existing_matching:-0}" -ne 0 ]; then
+            echo "::error::GitHub release (including draft) already exists for tag ${TAG}; refusing to publish"
+            exit 1
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Re-verify tag points to verified commit immediately before GHCR push
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')
+          read -r kind sha <<< "$ref"
+          depth=0
+          while [ "$kind" = "tag" ]; do
+            depth=$((depth + 1))
+            if [ "$depth" -gt 5 ]; then
+              echo "::error::Tag ${TAG} dereference exceeded limit"
+              exit 1
+            fi
+            nested=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.type + " " + .object.sha')
+            read -r kind sha <<< "$nested"
+          done
+          if [ "$kind" != "commit" ] || [ "$sha" != "$VERIFIED_COMMIT" ]; then
+            echo "::error::Tag ${TAG} moved to ${kind}:${sha} (expected commit:${VERIFIED_COMMIT}); refusing to push to GHCR"
+            exit 1
+          fi
+
+      - name: Push verified multi-arch image to GHCR
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHORT_SHA: ${{ needs.verify.outputs.short_sha }}
+          EXPECTED_IMAGE_DIGEST: ${{ needs.build-and-smoke.outputs.image_digest }}
+          OCI_DIR: ${{ runner.temp }}/oci-image
+        run: |
+          set -euo pipefail
+          pushed=$(docker run --rm --user "$(id -u):$(id -g)" \
+            -e DOCKER_CONFIG=/docker-config \
+            -v "${HOME}/.docker:/docker-config:ro" \
+            -v "${OCI_DIR}:/oci:ro" \
+            "$CRANE_IMAGE" \
+            push /oci "${IMAGE}:${VERSION}")
+          expected_ref="${IMAGE}@${EXPECTED_IMAGE_DIGEST}"
+          if [ "$pushed" != "$expected_ref" ]; then
+            echo "::error::Pushed image ref ${pushed} != expected ${expected_ref}"
+            exit 1
+          fi
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e DOCKER_CONFIG=/docker-config \
+            -v "${HOME}/.docker:/docker-config:ro" \
+            "$CRANE_IMAGE" \
+            tag "$expected_ref" "sha-${SHORT_SHA}"
+          echo "Published ${IMAGE}:${VERSION} and ${IMAGE}:sha-${SHORT_SHA} (${EXPECTED_IMAGE_DIGEST})"
+
+      # `create-storage-record: false`: creating an organization storage record
+      # requires `artifact-metadata: write`, which this job deliberately does
+      # not take. Provenance is pushed alongside the image on GHCR (via the OCI
+      # referrers fallback tag) and stored in GitHub's attestation store, which
+      # `gh attestation verify` verifies directly.
+      - name: Attest container image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.build-and-smoke.outputs.image_digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Log out of GHCR immediately after image publish and attestation
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          rm -f "${HOME}/.docker/config.json"
+
+      - name: Attest Python distribution provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+
+      - name: Create GitHub release and attach distributions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+          WHEEL_NAME: ${{ needs.build-and-smoke.outputs.wheel_name }}
+          SDIST_NAME: ${{ needs.build-and-smoke.outputs.sdist_name }}
+        run: |
+          set -euo pipefail
+          # Re-verify tag binding right before release creation to close the
+          # TOCTOU window during image push and Sigstore attestation.
+          ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')
+          read -r kind sha <<< "$ref"
+          depth=0
+          while [ "$kind" = "tag" ]; do
+            depth=$((depth + 1))
+            if [ "$depth" -gt 5 ]; then
+              echo "::error::Tag ${TAG} dereference exceeded limit"
+              exit 1
+            fi
+            nested=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.type + " " + .object.sha')
+            read -r kind sha <<< "$nested"
+          done
+          if [ "$kind" != "commit" ] || [ "$sha" != "$VERIFIED_COMMIT" ]; then
+            echo "::error::Tag ${TAG} moved to ${kind}:${sha} (expected commit:${VERIFIED_COMMIT}); refusing to create release"
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "transect-firth ${TAG}" \
+            --notes-file release-notes/release-notes.md \
+            -- "dist/${WHEEL_NAME}" "dist/${SDIST_NAME}"
+
+      - name: Write published release summary
+        shell: bash
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHORT_SHA: ${{ needs.verify.outputs.short_sha }}
+          IMAGE_DIGEST: ${{ needs.build-and-smoke.outputs.image_digest }}
+          WHEEL_NAME: ${{ needs.build-and-smoke.outputs.wheel_name }}
+          WHEEL_SHA256: ${{ needs.build-and-smoke.outputs.wheel_sha256 }}
+          SDIST_NAME: ${{ needs.build-and-smoke.outputs.sdist_name }}
+          SDIST_SHA256: ${{ needs.build-and-smoke.outputs.sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Published transect-firth ${TAG}"
+            echo
+            echo "- **Container image:** \`${IMAGE}@${IMAGE_DIGEST}\`"
+            echo "  - Tags: \`${IMAGE}:${VERSION}\`, \`${IMAGE}:sha-${SHORT_SHA}\`"
+            echo "- **GitHub release:** \`${TAG}\`"
+            echo "  - Wheel: \`${WHEEL_NAME}\` (\`sha256:${WHEEL_SHA256}\`)"
+            echo "  - Source distribution: \`${SDIST_NAME}\` (\`sha256:${SDIST_SHA256}\`)"
+            echo
+            echo "Verify provenance:"
+            echo
+            echo '```sh'
+            echo "gh attestation verify \"oci://${IMAGE}@${IMAGE_DIGEST}\" --repo ${GITHUB_REPOSITORY}"
+            echo "gh attestation verify \"${WHEEL_NAME}\" --repo ${GITHUB_REPOSITORY}"
+            echo "gh attestation verify \"${SDIST_NAME}\" --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
