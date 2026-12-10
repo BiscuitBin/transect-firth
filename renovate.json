@@ -253,6 +253,18 @@
       "extractVersionTemplate": "^(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)$",
       "versioningTemplate": "semver",
       "autoReplaceStringTemplate": "# ghcr.io/astral-sh/uv tag: {{{newValue}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Track digest-pinned container images used by .github/workflows/release.yml.",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/release\\.yml$/"
+      ],
+      "matchStrings": [
+        "(?m)^(?<indentation>[ \\t]*(?:[A-Za-z0-9_-]+):[ \\t]+(?:image=)?)(?<depName>[a-z0-9.-]+(?:/[a-z0-9._-]+)+):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[0-9a-f]{64})[ \\t]*$"
+      ],
+      "datasourceTemplate": "docker",
+      "autoReplaceStringTemplate": "{{{indentation}}}{{{depName}}}:{{{newValue}}}@{{{newDigest}}}"
     }
   ]
 }

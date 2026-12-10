@@ -61,7 +61,7 @@ Automated dependency updates arrive through [Renovate](renovate.json) on an earl
 - third-party `prek` hook commit SHAs (preserving `# vX.Y.Z` comments) in [.pre-commit-config.yaml](.pre-commit-config.yaml) and [.pre-commit-fix.yaml](.pre-commit-fix.yaml), with `markdownlint-cli2` grouped across both configs;
 - `LYCHEE_VERSION` in [.pre-commit-config.yaml](.pre-commit-config.yaml) (grouped with the `lycheeverse/lychee` hook commit) and `TAPLO_VERSION` in [scripts/install_hooks.py](scripts/install_hooks.py);
 - container base and builder image digests in [Dockerfile](Dockerfile) (`cgr.dev/chainguard/wolfi-base` and `ghcr.io/astral-sh/uv`, digest-pinned via `docker:pinDigests`);
-- GitHub Actions commit digests across `.github/`;
+- GitHub Actions commit digests across `.github/` and digest-pinned helper container images in [.github/workflows/release.yml](.github/workflows/release.yml);
 - the pinned `rust-just` version in [.github/actions/setup/action.yml](.github/actions/setup/action.yml).
 
 `requires-python` in [pyproject.toml](pyproject.toml), [.python-version](.python-version) ([decision 0002](docs/decisions/0002-python-floor.md)), and GitHub-hosted runner OS labels in [.github/workflows/ci.yml](.github/workflows/ci.yml) (`github-runner`, such as `ubuntu-24.04-arm`) are moved by hand only. When Renovate opens an update PR for `lycheeverse/lychee`, `tamasfe/taplo`, or `hadolint/hadolint`, update the pinned archive and binary SHA-256 checksums in [scripts/install_hooks.py](scripts/install_hooks.py) on that PR before merging so `just initialize` and CI verification succeed.
