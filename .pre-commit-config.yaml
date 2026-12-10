@@ -88,12 +88,15 @@ repos:
         pass_filenames: false
         types: [toml]
 
+      # Always invoke so deletions and renames out of `docs/specs/` (which prek
+      # excludes from `files:` matching) are caught by inspecting the staged Git
+      # index diff inside `scripts/spec_gate.py`; unrelated commits exit 0 immediately.
       - id: spec-gate
         name: Allium spec gate
         entry: just spec-gate
         language: system
         pass_filenames: false
-        files: ^(.*\.allium|docs/specs/spec-gate\.toml)$
+        always_run: true
 
   # Use the checker's own repository rather than the npm wrapper, which
   # downloads an unpinned binary on first run and races across prek processes.

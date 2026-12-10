@@ -413,15 +413,12 @@ def _prepare_hook_test_repo(repo: Path) -> Path:
     shutil.copytree(SPECS_DIR, repo / "docs" / "specs")
     tests_dir = repo / "tests"
     tests_dir.mkdir()
-    (tests_dir / "test_smoke.py").write_text(
-        "# Copyright 2026 Steven Cutting\n"
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        '"""Minimal smoke test."""\n\n\n'
-        "def test_ok() -> None:\n"
-        '    """Pass trivially."""\n'
-        "    assert True\n",
-        encoding="utf-8",
+    shutil.copytree(
+        REPO_ROOT / "tests" / "fixtures" / "py-lint-violation",
+        tests_dir / "fixtures" / "py-lint-violation",
     )
+    for test_file in ("conftest.py", "test_async.py"):
+        shutil.copy2(REPO_ROOT / "tests" / test_file, tests_dir / test_file)
     return repo
 
 
@@ -433,16 +430,19 @@ def test_repo_specs_pass_in_process_check_analyse_and_parse() -> None:
     mod = _load_spec_gate_module()
     cfg = mod.load_config(SPEC_GATE_CONFIG)
 
-    spec_files = sorted(SPECS_DIR.rglob("*.allium"))
-    assert spec_files == [ROOT_SPEC], f"expected one root spec {ROOT_SPEC}, got {spec_files}"
+    canonical_files = sorted(SPECS_DIR.rglob("*.allium"))
+    assert canonical_files == [ROOT_SPEC], (
+        f"expected one root spec {ROOT_SPEC}, got {canonical_files}"
+    )
 
     check_report, analyse_report = _assert_specs_pass_in_process(
-        [REPO_ROOT / cfg.specs_dir],
+        [SPECS_DIR],
         fail_on=cfg.fail_on,
         fail_on_findings=cfg.fail_on_findings,
     )
-    assert len(check_report.files) == 1
-    assert len(analyse_report.files) == 1
+    canonical_resolved = {path.resolve() for path in canonical_files}
+    assert {Path(f.spec_file).resolve() for f in check_report.files} == canonical_resolved
+    assert {Path(f.spec_file).resolve() for f in analyse_report.files} == canonical_resolved
 
     # Also exercise alliumpy.parse and Diagnostic from 3.6.1.
     parsed_diags = alliumpy.parse(ROOT_SPEC.read_text(encoding="utf-8"))
@@ -672,8 +672,17 @@ def test_shared_threshold_controls_both_recipe_and_in_process_policy(tmp_path: P
         "--format",
         "text",
         "--",
-        repo_cfg.specs_dir,
+        "docs/specs",
     ]
+    assert mod.DEFAULT_SPECS_DIR == "docs/specs"
+
+    # Attempting to redirect the gate away from `docs/specs` via `specs_dir` is rejected.
+    redirected_cfg = _write_text(
+        tmp_path / "redirect.toml",
+        base_text.replace("[policy]\n", '[policy]\nspecs_dir = "scratch"\n', 1),
+    )
+    with pytest.raises(ValueError, match="unexpected \\[policy\\] key"):
+        mod.load_config(redirected_cfg)
 
     info_cfg_path = _write_text(
         tmp_path / "info.toml",
@@ -1007,14 +1016,16 @@ async def test_prek_spec_gate_hook_fires_on_allium_and_config_commits(tmp_path: 
     assert "Item.note" in cfg_output
 
 
-def _assert_redacted_block(
+def _assert_no_token_leak(
     returncode: int,
     output: str,
     fake_token: str,
     token_body: str,
+    *,
+    required_marker: str,
 ) -> None:
     assert returncode != EXIT_PASSED, output
-    assert "REDACTED" in output, output
+    assert required_marker in output, output
     assert fake_token not in output
     assert token_body not in output
 
@@ -1023,7 +1034,7 @@ def _assert_redacted_block(
 async def test_spec_gate_hook_prescan_blocks_draft_symlink_and_direct_prek_secrets(
     tmp_path: Path,
 ) -> None:
-    """Secret pre-scan catches untracked drafts, symlinks, bare `--`, and direct `prek` runs."""
+    """Hook gate catches untracked drafts, symlinks, bare `--`, and direct `prek` runs."""
     repo = await _init_synced_hook_repo(tmp_path / "secret-hook-repo")
     commit_env = _hook_commit_env()
     fake_token, token_body = _make_fake_github_token(
@@ -1032,7 +1043,7 @@ async def test_spec_gate_hook_prescan_blocks_draft_symlink_and_direct_prek_secre
     secret_body = f"-- allium: 3\nentity {fake_token} {{}}\n"
     extra_spec = _write_text(repo / "docs" / "specs" / "extra.allium", _CLEAN_SPEC)
 
-    # 1. Untracked draft `.allium` with fake token is caught with REDACTED output.
+    # 1. Untracked non-ignored draft `.allium` with fake token is caught with REDACTED output.
     draft_spec = _write_text(repo / "docs" / "specs" / "draft_leak.allium", secret_body)
     await run_git(repo, "add", "docs/specs/extra.allium")
     draft_res = await run_git(
@@ -1044,16 +1055,17 @@ async def test_spec_gate_hook_prescan_blocks_draft_symlink_and_direct_prek_secre
         extra_env=commit_env,
         strip_virtual_env=True,
     )
-    _assert_redacted_block(
+    _assert_no_token_leak(
         draft_res.returncode,
         draft_res.stdout + draft_res.stderr,
         fake_token,
         token_body,
+        required_marker="REDACTED",
     )
     await anyio.Path(draft_spec).unlink()
 
-    # 2. Symlinked `.allium` (pointing outside the repo) and a directory symlink cycle do not
-    # bypass secret pre-scanning or hang.
+    # 2. Symlinked `.allium` (pointing outside the repo) and a directory symlink cycle are
+    # refused before Allium runs, leaking nothing and never hanging.
     external_secret = _write_text(tmp_path / "outside.allium", secret_body)
     linked_spec = repo / "docs" / "specs" / "linked.allium"
     loop_dir = repo / "docs" / "specs" / "loop"
@@ -1068,11 +1080,12 @@ async def test_spec_gate_hook_prescan_blocks_draft_symlink_and_direct_prek_secre
         extra_env=commit_env,
         strip_virtual_env=True,
     )
-    _assert_redacted_block(
+    _assert_no_token_leak(
         sym_res.returncode,
         sym_res.stdout + sym_res.stderr,
         fake_token,
         token_body,
+        required_marker="refusing symlink",
     )
     await anyio.Path(linked_spec).unlink()
     await anyio.Path(loop_dir).unlink()
@@ -1094,13 +1107,246 @@ async def test_spec_gate_hook_prescan_blocks_draft_symlink_and_direct_prek_secre
         env=direct_env,
         check=False,
     )
-    _assert_redacted_block(
+    _assert_no_token_leak(
         direct_proc.returncode,
         direct_proc.stdout.decode("utf-8", errors="replace")
         + direct_proc.stderr.decode("utf-8", errors="replace"),
         fake_token,
         token_body,
+        required_marker="REDACTED",
     )
+
+
+@pytest.mark.anyio
+async def test_full_just_check_blocks_symlink_and_ignored_spec_secrets_without_leak(
+    tmp_path: Path,
+) -> None:
+    """`just check` refuses symlinks and git-ignored `.allium` drafts before Allium echoes them."""
+    repo = await _init_synced_hook_repo(tmp_path / "full-check-repo")
+    check_env = isolated_git_env(_hook_commit_env(), strip_virtual_env=True)
+    check_env.pop("UV_PROJECT_ENVIRONMENT", None)
+    check_env.pop("TRANSECT_FIRTH_HOOK_SCOPE", None)
+    check_env.pop("PRE_COMMIT", None)
+
+    fake_token, token_body = _make_fake_github_token(
+        ("5R9n", "W2kM", "8qT4", "vP6x", "B3yH", "1cJ7", "dL0z", "F4sN", "9eK2"),
+    )
+    secret_body = f"-- allium: 3\nentity {fake_token} {{}}\n"
+
+    # 1. Synthetic token in a symlink target under `docs/specs/`.
+    external_file = _write_text(tmp_path / "external_secret.allium", secret_body)
+    linked_spec = repo / "docs" / "specs" / "linked_secret.allium"
+    await anyio.Path(linked_spec).symlink_to(external_file)
+    sym_file_proc = await anyio.run_process(
+        [_just_bin(), "check"],
+        cwd=repo,
+        env=check_env,
+        check=False,
+    )
+    _assert_no_token_leak(
+        sym_file_proc.returncode,
+        sym_file_proc.stdout.decode("utf-8", errors="replace")
+        + sym_file_proc.stderr.decode("utf-8", errors="replace"),
+        fake_token,
+        token_body,
+        required_marker="refusing symlink",
+    )
+    await anyio.Path(linked_spec).unlink()
+
+    # 2. Synthetic token inside a symlinked directory under `docs/specs/`.
+    external_dir = _make_dir(tmp_path / "external_dir")
+    _write_text(external_dir / "nested_secret.allium", secret_body)
+    linked_dir = repo / "docs" / "specs" / "linked_dir"
+    await anyio.Path(linked_dir).symlink_to(external_dir)
+    sym_dir_proc = await anyio.run_process(
+        [_just_bin(), "check"],
+        cwd=repo,
+        env=check_env,
+        check=False,
+    )
+    _assert_no_token_leak(
+        sym_dir_proc.returncode,
+        sym_dir_proc.stdout.decode("utf-8", errors="replace")
+        + sym_dir_proc.stderr.decode("utf-8", errors="replace"),
+        fake_token,
+        token_body,
+        required_marker="refusing symlink",
+    )
+    await anyio.Path(linked_dir).unlink()
+
+    # 3. Synthetic token inside a git-ignored `.allium` draft (`.env.*` matches root `.gitignore`).
+    ignored_spec = _write_text(repo / "docs" / "specs" / ".env.draft.allium", secret_body)
+    ignored_proc = await anyio.run_process(
+        [_just_bin(), "check"],
+        cwd=repo,
+        env=check_env,
+        check=False,
+    )
+    _assert_no_token_leak(
+        ignored_proc.returncode,
+        ignored_proc.stdout.decode("utf-8", errors="replace")
+        + ignored_proc.stderr.decode("utf-8", errors="replace"),
+        fake_token,
+        token_body,
+        required_marker="refusing git-ignored .allium file",
+    )
+    await anyio.Path(ignored_spec).unlink()
+
+
+@pytest.mark.anyio
+async def test_prek_spec_gate_hook_catches_spec_deletions_and_renames(tmp_path: Path) -> None:
+    """Real commits deleting or renaming `docs/specs/transect-firth.allium` away are blocked."""
+    repo = await _init_synced_hook_repo(tmp_path / "delete-rename-repo")
+    commit_env = _hook_commit_env()
+
+    # 1. Deleting the sole root spec is caught despite prek skipping deleted paths.
+    await run_git(repo, "rm", "docs/specs/transect-firth.allium")
+    del_res = await run_git(
+        repo,
+        "commit",
+        "-m",
+        "delete root spec",
+        check_ok=False,
+        extra_env=commit_env,
+        strip_virtual_env=True,
+    )
+    del_out = del_res.stdout + del_res.stderr
+    assert del_res.returncode != EXIT_PASSED, del_out
+    assert "Allium spec gate" in del_out
+    assert "no .allium files remain" in del_out
+    await run_git(repo, "reset", "--hard", "HEAD")
+
+    # 2. Renaming the root spec out of `docs/specs/` to a non-`.allium` file is caught.
+    await run_git(repo, "mv", "docs/specs/transect-firth.allium", "docs/renamed.txt")
+    mv_txt = await run_git(
+        repo,
+        "commit",
+        "-m",
+        "rename spec to txt",
+        check_ok=False,
+        extra_env=commit_env,
+        strip_virtual_env=True,
+    )
+    mv_txt_out = mv_txt.stdout + mv_txt.stderr
+    assert mv_txt.returncode != EXIT_PASSED, mv_txt_out
+    assert "Allium spec gate" in mv_txt_out
+    assert "no .allium files remain" in mv_txt_out
+    await run_git(repo, "reset", "--hard", "HEAD")
+
+    # 3. Renaming the root spec out of `docs/specs/` to another `.allium` path is caught.
+    await run_git(repo, "mv", "docs/specs/transect-firth.allium", "docs/moved.allium")
+    mv_allium = await run_git(
+        repo,
+        "commit",
+        "-m",
+        "move spec outside docs/specs",
+        check_ok=False,
+        extra_env=commit_env,
+        strip_virtual_env=True,
+    )
+    mv_allium_out = mv_allium.stdout + mv_allium.stderr
+    assert mv_allium.returncode != EXIT_PASSED, mv_allium_out
+    assert "Allium spec gate" in mv_allium_out
+    assert "no .allium files remain" in mv_allium_out
+    await run_git(repo, "reset", "--hard", "HEAD")
+
+    # 4. Untracking the spec via `git rm --cached` (still present on disk) is also caught.
+    await run_git(repo, "rm", "--cached", "docs/specs/transect-firth.allium")
+    rm_cached = await run_git(
+        repo,
+        "commit",
+        "-m",
+        "untrack root spec",
+        check_ok=False,
+        extra_env=commit_env,
+        strip_virtual_env=True,
+    )
+    rm_cached_out = rm_cached.stdout + rm_cached.stderr
+    assert rm_cached.returncode != EXIT_PASSED, rm_cached_out
+    assert "Allium spec gate" in rm_cached_out
+    assert "no .allium files remain" in rm_cached_out
+    await run_git(repo, "reset", "--hard", "HEAD")
+
+    # 5. Unrelated commit (touching neither `.allium` nor `docs/specs/`) still passes cleanly.
+    _write_text(repo / "README.md", "# transect-firth\n\nUpdated readme.\n")
+    await run_git(repo, "add", "README.md")
+    await run_git(
+        repo,
+        "commit",
+        "-m",
+        "unrelated readme update",
+        check_ok=True,
+        extra_env=commit_env,
+        strip_virtual_env=True,
+    )
+
+
+def _cli_entry_points() -> tuple[tuple[str, list[str]], ...]:
+    script = shutil.which("transect-firth", path=str(Path(sys.executable).parent))
+    assert script is not None, f"no transect-firth console script beside {sys.executable}"
+    return (
+        ("console_script", [script]),
+        ("module_entry", [sys.executable, "-I", "-m", "transect_firth"]),
+    )
+
+
+@pytest.mark.anyio
+async def test_root_spec_matches_observed_cli_behaviour_on_both_entry_points() -> None:
+    """Both `transect-firth` and `python -m transect_firth` satisfy every root-spec contract."""
+    version = importlib.metadata.version("transect-firth")
+    expected_version_line = f"transect-firth {version}\n"
+
+    outputs_by_entry: dict[str, dict[str, tuple[int, str, str]]] = {}
+    for name, base_cmd in _cli_entry_points():
+        recorded: dict[str, tuple[int, str, str]] = {}
+        for case, argv in (
+            ("version", ["--version"]),
+            ("help_long", ["--help"]),
+            ("help_short", ["-h"]),
+            ("no_args", []),
+            ("unknown_flag", ["--no-such-option"]),
+            ("unknown_positional", ["unexpected-arg"]),
+        ):
+            proc = await anyio.run_process([*base_cmd, *argv], check=False)
+            recorded[case] = (
+                proc.returncode,
+                proc.stdout.decode("utf-8"),
+                proc.stderr.decode("utf-8"),
+            )
+        outputs_by_entry[name] = recorded
+
+        # VersionContract: exact version line with trailing newline, empty stderr, exit 0.
+        v_rc, v_out, v_err = recorded["version"]
+        assert v_rc == EXIT_PASSED
+        assert v_out == expected_version_line
+        assert not v_err
+
+        # HelpContract: --help, -h, and no arguments print the same usage block listing options.
+        for help_case in ("help_long", "help_short", "no_args"):
+            h_rc, h_out, h_err = recorded[help_case]
+            assert h_rc == EXIT_PASSED
+            assert h_out.startswith("usage: transect-firth")
+            assert "-h" in h_out
+            assert "--help" in h_out
+            assert "--version" in h_out
+            assert h_out.endswith("\n")
+            assert not h_err
+        assert recorded["help_long"] == recorded["help_short"] == recorded["no_args"]
+
+        # UsageErrorContract: empty stdout, usage line + error naming offending argument, exit 2.
+        for err_case, offending in (
+            ("unknown_flag", "--no-such-option"),
+            ("unknown_positional", "unexpected-arg"),
+        ):
+            e_rc, e_out, e_err = recorded[err_case]
+            assert e_rc == EXIT_USAGE
+            assert not e_out
+            assert e_err.startswith("usage: transect-firth")
+            assert "unrecognized arguments" in e_err
+            assert offending in e_err
+
+    # EquivalentEntryPoints: console script and `python -m transect_firth` are byte-identical.
+    assert outputs_by_entry["console_script"] == outputs_by_entry["module_entry"]
 
 
 def test_no_allium_agent_skills_are_vendored() -> None:

@@ -6,7 +6,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import tomllib
 from collections import deque
 from dataclasses import dataclass
@@ -17,11 +16,14 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SPECS_DIR = "docs/specs"
 DEFAULT_CONFIG_PATH = REPO_ROOT / "docs" / "specs" / "spec-gate.toml"
 SEVERITIES: tuple[str, ...] = ("error", "warning", "info")
 SCOPE_ENV_VAR = "TRANSECT_FIRTH_HOOK_SCOPE"
 SECRET_HOOK_IDS: tuple[str, ...] = ("gitleaks", "detect-private-key")
 BATCH_SIZE = 200
+_ALLOWED_POLICY_KEYS = frozenset({"fail_on", "fail_on_findings"})
+_ALLOWED_ALLIUMPY_KEYS = frozenset({"distribution_version", "allium_version"})
 _FALSY_ENV_VALUES = frozenset({"", "0", "false", "no", "off"})
 _PRESCAN_STRIP_VARS: tuple[str, ...] = (
     "GITLEAKS_CONFIG",
@@ -38,7 +40,6 @@ class SpecGateConfig:
 
     fail_on: str
     fail_on_findings: bool
-    specs_dir: str
     distribution_version: str
     allium_version: str
 
@@ -77,6 +78,7 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> SpecGateConfig:
 
     Raises:
         TypeError: If expected tables or fields have the wrong TOML type.
+        ValueError: If unexpected keys appear in `[policy]` or `[alliumpy]`.
     """
     raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
     policy = raw.get("policy")
@@ -84,6 +86,15 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> SpecGateConfig:
     if not isinstance(policy, dict) or not isinstance(alliumpy_cfg, dict):
         msg = f"spec-gate: missing [policy] or [alliumpy] table in {config_path}"
         raise TypeError(msg)
+
+    extra_policy = sorted(set(policy) - _ALLOWED_POLICY_KEYS)
+    if extra_policy:
+        msg = f"spec-gate: unexpected [policy] key(s) in {config_path}: {extra_policy}"
+        raise ValueError(msg)
+    extra_alliumpy = sorted(set(alliumpy_cfg) - _ALLOWED_ALLIUMPY_KEYS)
+    if extra_alliumpy:
+        msg = f"spec-gate: unexpected [alliumpy] key(s) in {config_path}: {extra_alliumpy}"
+        raise ValueError(msg)
 
     fail_on = _require_non_empty_str(policy, "fail_on", config_path)
     failing_severities(fail_on)
@@ -93,7 +104,6 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> SpecGateConfig:
         msg = f"spec-gate: expected boolean for 'fail_on_findings' in {config_path}"
         raise TypeError(msg)
 
-    specs_dir = _require_non_empty_str(policy, "specs_dir", config_path)
     distribution_version = _require_non_empty_str(
         alliumpy_cfg,
         "distribution_version",
@@ -104,7 +114,6 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> SpecGateConfig:
     return SpecGateConfig(
         fail_on=fail_on,
         fail_on_findings=fail_on_findings,
-        specs_dir=specs_dir,
         distribution_version=distribution_version,
         allium_version=allium_version,
     )
@@ -144,7 +153,7 @@ def build_gate_command(
         Argument vector ready for `subprocess.run`.
     """
     effective_paths = _strip_leading_separator(paths)
-    targets = [_normalize_cli_path(path) for path in (effective_paths or [config.specs_dir])]
+    targets = [_normalize_cli_path(path) for path in (effective_paths or [DEFAULT_SPECS_DIR])]
 
     cmd = [
         alliumpy_bin,
@@ -177,20 +186,21 @@ def _resolve_tool(name: str) -> str:
     return str(Path(resolved).absolute())
 
 
-def _prescan_env(base_env: Mapping[str, str], *, strip_git: bool = False) -> dict[str, str]:
+def _prescan_env(base_env: Mapping[str, str]) -> dict[str, str]:
     env = dict(base_env)
     for var in _PRESCAN_STRIP_VARS:
         env.pop(var, None)
-    if strip_git:
-        for key in [k for k in env if k.startswith("GIT_")]:
-            env.pop(key, None)
     env["UV_OFFLINE"] = "1"
     return env
 
 
-def _list_git_paths(cwd: Path, base_env: Mapping[str, str], *git_args: str) -> set[str]:
+def _run_git(
+    cwd: Path,
+    base_env: Mapping[str, str],
+    *git_args: str,
+) -> subprocess.CompletedProcess[bytes]:
     git_bin = _resolve_tool("git")
-    proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved git executable, fixed args, no shell
+    return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved git executable, fixed args, no shell
         [git_bin, *git_args],
         cwd=cwd,
         env=dict(base_env),
@@ -198,6 +208,10 @@ def _list_git_paths(cwd: Path, base_env: Mapping[str, str], *git_args: str) -> s
         capture_output=True,
         check=False,
     )
+
+
+def _list_git_paths(cwd: Path, base_env: Mapping[str, str], *git_args: str) -> set[str]:
+    proc = _run_git(cwd, base_env, *git_args)
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", errors="replace").strip()
         msg = f"spec-gate: git {' '.join(git_args)} failed: {detail}"
@@ -205,97 +219,134 @@ def _list_git_paths(cwd: Path, base_env: Mapping[str, str], *git_args: str) -> s
     return {os.fsdecode(entry) for entry in proc.stdout.split(b"\x00") if entry}
 
 
-def _stat_dir_key(path: Path) -> tuple[int, int] | None:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino)
+def _list_scanned_repo_paths(repo_root: Path, base_env: Mapping[str, str]) -> set[str]:
+    """Return tracked and non-ignored untracked paths matching `scripts/secret_scan.py`.
 
-
-def _is_readable_allium_entry(entry: os.DirEntry[str], entry_path: Path) -> bool:
-    if not entry.name.endswith(".allium"):
-        return False
-    try:
-        is_file = entry.is_file(follow_symlinks=True)
-    except OSError:
-        return False
-    return is_file and os.access(entry_path, os.R_OK)
-
-
-def _record_allium_target(
-    entry_path: Path,
-    *,
-    via_symlink: bool,
-    repo_root_resolved: Path,
-    in_repo_regular: list[str],
-    symlink_or_external: list[Path],
-) -> None:
-    if via_symlink:
-        symlink_or_external.append(entry_path)
-        return
-    try:
-        rel = entry_path.resolve().relative_to(repo_root_resolved).as_posix()
-    except ValueError:
-        symlink_or_external.append(entry_path)
-        return
-    in_repo_regular.append(rel)
-
-
-def _collect_readable_specs(
-    repo_root: Path,
-    specs_dir: Path,
-) -> tuple[list[str], list[Path]]:
-    """Collect readable `.allium` files under `specs_dir`, following symlinks safely.
-
-    Follows directory symlinks with `(st_dev, st_ino)` cycle detection so symlinked trees
-    checked by `alliumpy gate` never bypass secret pre-scanning. Symlinked files, files under
-    symlinked directories, and files outside `repo_root` are returned separately so they can
-    be materialized as regular files for `gitleaks` (which skips symlink targets).
+    Honours only the repository root `.gitignore` (ignoring global excludes and nested
+    `.gitignore` files) so the allowed `.allium` set matches `just secret-scan` exactly.
 
     Returns:
-        Tuple of `(in_repo_regular_rel_paths, symlink_or_external_paths)`.
+        Set of repo-relative POSIX paths covered by secret scanning.
     """
-    root_key = _stat_dir_key(specs_dir)
-    if root_key is None or not specs_dir.is_dir():
-        return ([], [])
+    ls_args = [
+        "-c",
+        f"core.excludesFile={os.devnull}",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+    ]
+    root_gitignore = repo_root / ".gitignore"
+    if root_gitignore.is_file():
+        ls_args.append(f"--exclude-from={root_gitignore}")
+    return _list_git_paths(repo_root, base_env, *ls_args)
 
-    repo_root_resolved = repo_root.resolve()
-    in_repo_regular: list[str] = []
-    symlink_or_external: list[Path] = []
-    visited_dirs: set[tuple[int, int]] = {root_key}
-    pending: deque[tuple[Path, bool]] = deque([(specs_dir, specs_dir.is_symlink())])
+
+def _is_spec_related_path(rel_path: str) -> bool:
+    return (
+        rel_path.endswith(".allium")
+        or rel_path == DEFAULT_SPECS_DIR
+        or rel_path.startswith(f"{DEFAULT_SPECS_DIR}/")
+    )
+
+
+def _staged_index_changes(repo_root: Path, base_env: Mapping[str, str]) -> set[str]:
+    """Return all paths added, modified, deleted, or renamed in the active commit index.
+
+    Uses `--no-renames` so both the source and destination paths of any rename are included.
+    Falls back to `git ls-files --cached` on unborn `HEAD`.
+
+    Returns:
+        Set of repo-relative paths changed in the staged index.
+    """
+    head_proc = _run_git(repo_root, base_env, "rev-parse", "--verify", "HEAD")
+    if head_proc.returncode != 0:
+        return _list_git_paths(repo_root, base_env, "ls-files", "-z", "--cached")
+    return _list_git_paths(
+        repo_root,
+        base_env,
+        "diff",
+        "--cached",
+        "--no-renames",
+        "--name-only",
+        "-z",
+    )
+
+
+def _staged_index_has_specs(repo_root: Path, base_env: Mapping[str, str]) -> bool:
+    tracked = _list_git_paths(repo_root, base_env, "ls-files", "-z", "--cached")
+    prefix = f"{DEFAULT_SPECS_DIR}/"
+    return any(path.startswith(prefix) and path.endswith(".allium") for path in tracked)
+
+
+def _check_ancestor_symlinks(repo_root: Path) -> None:
+    ancestor = repo_root
+    for part in Path(DEFAULT_SPECS_DIR).parts:
+        ancestor /= part
+        if ancestor.is_symlink():
+            rel_ancestor = ancestor.relative_to(repo_root).as_posix()
+            msg = f"spec-gate: refusing symlink under {DEFAULT_SPECS_DIR}: {rel_ancestor}"
+            raise RuntimeError(msg)
+
+
+def _inspect_spec_entry(
+    entry: os.DirEntry[str],
+    repo_root: Path,
+    scanned_paths: set[str],
+    pending: deque[Path],
+    readable_regular: list[str],
+) -> None:
+    entry_path = Path(entry.path)
+    rel = entry_path.relative_to(repo_root).as_posix()
+    if entry.is_symlink():
+        msg = f"spec-gate: refusing symlink under {DEFAULT_SPECS_DIR}: {rel}"
+        raise RuntimeError(msg)
+    if entry.is_dir(follow_symlinks=False):
+        pending.append(entry_path)
+        return
+    if not entry.name.endswith(".allium"):
+        return
+    if not entry.is_file(follow_symlinks=False):
+        msg = f"spec-gate: refusing non-regular .allium entry under {DEFAULT_SPECS_DIR}: {rel}"
+        raise RuntimeError(msg)
+    if rel not in scanned_paths:
+        msg = f"spec-gate: refusing git-ignored .allium file under {DEFAULT_SPECS_DIR}: {rel}"
+        raise RuntimeError(msg)
+    if os.access(entry_path, os.R_OK):
+        readable_regular.append(rel)
+
+
+def _validate_default_specs_tree(repo_root: Path, base_env: Mapping[str, str]) -> list[str]:
+    """Reject symlinks and git-ignored `.allium` files under `docs/specs/` before Allium runs.
+
+    Every regular `.allium` file under `docs/specs/` must belong to the same non-ignored
+    file set that `just secret-scan` scans, and symlinks are refused so credentials in
+    symlink targets or git-ignored drafts can never be echoed by Allium diagnostics.
+
+    Returns:
+        Sorted list of repo-relative readable regular `.allium` paths under `docs/specs/`.
+    """
+    _check_ancestor_symlinks(repo_root)
+    specs_root = repo_root / DEFAULT_SPECS_DIR
+    if not specs_root.is_dir():
+        return []
+
+    scanned_paths = _list_scanned_repo_paths(repo_root, base_env)
+    readable_regular: list[str] = []
+    pending: deque[Path] = deque([specs_root])
 
     while pending:
-        current_dir, via_symlink = pending.popleft()
+        current_dir = pending.popleft()
         try:
             with os.scandir(current_dir) as entries:
                 sorted_entries = sorted(entries, key=lambda item: item.name)
         except OSError:
+            # Leave unsearchable directories for `alliumpy gate` to report with exit 1.
             continue
-
         for entry in sorted_entries:
-            entry_path = Path(entry.path)
-            entry_via_symlink = via_symlink or entry.is_symlink()
-            try:
-                is_dir = entry.is_dir(follow_symlinks=True)
-            except OSError:
-                continue
-            if is_dir:
-                dir_key = _stat_dir_key(entry_path)
-                if dir_key is not None and dir_key not in visited_dirs:
-                    visited_dirs.add(dir_key)
-                    pending.append((entry_path, entry_via_symlink))
-            elif _is_readable_allium_entry(entry, entry_path):
-                _record_allium_target(
-                    entry_path,
-                    via_symlink=entry_via_symlink,
-                    repo_root_resolved=repo_root_resolved,
-                    in_repo_regular=in_repo_regular,
-                    symlink_or_external=symlink_or_external,
-                )
+            _inspect_spec_entry(entry, repo_root, scanned_paths, pending, readable_regular)
 
-    return (sorted(in_repo_regular), symlink_or_external)
+    return sorted(readable_regular)
 
 
 def _run_secret_hooks(
@@ -328,69 +379,18 @@ def _run_secret_hooks(
                 raise RuntimeError(msg)
 
 
-def _prescan_materialized_targets(
-    prek_bin: str,
-    config_src: Path,
-    base_env: Mapping[str, str],
-    targets: Sequence[Path],
-) -> None:
-    """Copy symlinked or external `.allium` targets into a temp repo and scan them redacted.
-
-    Raises:
-        RuntimeError: If temporary Git initialization or secret scanning fails.
-    """
-    git_bin = _resolve_tool("git")
-    clean_env = _prescan_env(base_env, strip_git=True)
-    with tempfile.TemporaryDirectory(prefix="transect-firth-spec-scan-") as tmp_dir:
-        tmp_root = Path(tmp_dir)
-        policy_copy = tmp_root / "policy.yaml"
-        policy_copy.write_bytes(config_src.read_bytes())
-
-        tmp_repo = tmp_root / "repo"
-        tmp_repo.mkdir()
-        init_proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  resolved git executable, fixed init args, no shell
-            [git_bin, "init", "--quiet"],
-            cwd=tmp_repo,
-            env=clean_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-        )
-        if init_proc.returncode != 0:
-            detail = init_proc.stderr.decode("utf-8", errors="replace").strip()
-            msg = f"spec-gate: failed to initialize secret pre-scan dir: {detail}"
-            raise RuntimeError(msg)
-
-        materialized: list[str] = []
-        for idx, source_path in enumerate(targets):
-            try:
-                payload = source_path.read_bytes()
-            except OSError:
-                continue
-            rel_name = f"target_{idx:04d}.allium"
-            (tmp_repo / rel_name).write_bytes(payload)
-            materialized.append(rel_name)
-
-        if materialized:
-            _run_secret_hooks(prek_bin, policy_copy, tmp_repo, clean_env, materialized)
-
-
 def _prescan_unscanned_specs(
     repo_root: Path,
-    specs_dir: str,
+    readable_regular: Sequence[str],
     scope: str,
     base_env: Mapping[str, str],
 ) -> None:
-    """Pre-scan `.allium` files under `specs_dir` not already scanned by earlier commit hooks.
+    """Pre-scan regular `.allium` files not already scanned by earlier commit hooks.
 
     Raises:
         RuntimeError: If secret scanning detects a leak or fails.
     """
-    in_repo_regular, symlink_or_external = _collect_readable_specs(
-        repo_root,
-        repo_root / specs_dir,
-    )
-    if not in_repo_regular and not symlink_or_external:
+    if not readable_regular:
         return
 
     if scope == "staged":
@@ -409,8 +409,8 @@ def _prescan_unscanned_specs(
         # Direct `prek run spec-gate` (`PRE_COMMIT=1`, unset scope) does not run `gitleaks` first.
         already_scanned = set()
 
-    pending_regular = [path for path in in_repo_regular if path not in already_scanned]
-    if not pending_regular and not symlink_or_external:
+    pending_regular = [path for path in readable_regular if path not in already_scanned]
+    if not pending_regular:
         return
 
     config_path = repo_root / ".pre-commit-config.yaml"
@@ -419,16 +419,53 @@ def _prescan_unscanned_specs(
         raise RuntimeError(msg)
 
     prek_bin = _resolve_tool("prek")
-    if pending_regular:
-        _run_secret_hooks(
-            prek_bin,
-            config_path,
-            repo_root,
-            _prescan_env(base_env),
-            pending_regular,
-        )
-    if symlink_or_external:
-        _prescan_materialized_targets(prek_bin, config_path, base_env, symlink_or_external)
+    _run_secret_hooks(
+        prek_bin,
+        config_path,
+        repo_root,
+        _prescan_env(base_env),
+        pending_regular,
+    )
+
+
+def _prepare_default_spec_run(
+    work_dir: Path,
+    scope: str,
+    active_env: Mapping[str, str],
+) -> int | None:
+    """Apply staged-index filtering, scanned-set enforcement, and hook secret pre-scanning.
+
+    Returns:
+        `None` to continue running `alliumpy gate`, or an early exit status (`0`, `1`, or `2`).
+    """
+    if scope == "staged":
+        try:
+            changed = _staged_index_changes(work_dir, active_env)
+        except RuntimeError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
+        if not any(_is_spec_related_path(path) for path in changed):
+            return 0
+        try:
+            has_specs = _staged_index_has_specs(work_dir, active_env)
+        except RuntimeError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
+        if not has_specs:
+            sys.stderr.write(
+                f"spec-gate: no .allium files remain under {DEFAULT_SPECS_DIR} "
+                "in the staged index\n"
+            )
+            return 2
+
+    try:
+        readable_regular = _validate_default_specs_tree(work_dir, active_env)
+        if scope in {"staged", "tracked"} or active_env.get("PRE_COMMIT") == "1":
+            _prescan_unscanned_specs(work_dir, readable_regular, scope, active_env)
+    except (RuntimeError, ValueError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    return None
 
 
 def run_spec_gate(
@@ -441,7 +478,7 @@ def run_spec_gate(
     """Invoke `alliumpy gate` with the shared policy and return its exit status unmasked.
 
     Returns:
-        Exact exit code returned by `alliumpy gate` (or 1/2 on pre-scan/config error).
+        Exact exit code returned by `alliumpy gate` (or 1/2 on pre-scan/config/policy error).
     """
     active_env = os.environ if env is None else env
     effective_paths = _strip_leading_separator(paths)
@@ -460,14 +497,10 @@ def run_spec_gate(
         return 2
 
     scope = active_env.get(SCOPE_ENV_VAR, "").strip()
-    if not effective_paths and (
-        scope in {"staged", "tracked"} or active_env.get("PRE_COMMIT") == "1"
-    ):
-        try:
-            _prescan_unscanned_specs(work_dir, config.specs_dir, scope, active_env)
-        except (RuntimeError, ValueError) as exc:
-            sys.stderr.write(f"{exc}\n")
-            return 1
+    if not effective_paths:
+        early_status = _prepare_default_spec_run(work_dir, scope, active_env)
+        if early_status is not None:
+            return early_status
 
     output_format = select_output_format(active_env)
     cmd = build_gate_command(alliumpy_bin, config, effective_paths, output_format=output_format)
