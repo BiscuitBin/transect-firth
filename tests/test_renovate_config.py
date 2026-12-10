@@ -167,12 +167,12 @@ def _extract_prek_pins(config_path: Path) -> list[tuple[str, str, str]]:
 
 
 def _check_required_managers_enabled(data: dict[str, object]) -> list[str]:
-    """Ensure required managers (`pep621`, `github-actions`, `custom.regex`) stay enabled.
+    """Ensure required managers (`pep621`, `github-actions`, `dockerfile`, `custom.regex`) stay on.
 
     Returns:
         Validation error messages for disabled or omitted required managers.
     """
-    required = ("pep621", "github-actions", "custom.regex")
+    required = ("pep621", "github-actions", "dockerfile", "custom.regex")
     errors: list[str] = []
     disabled = _as_str_list(data.get("disabledManagers"))
     errors.extend(
@@ -244,6 +244,7 @@ def _check_top_level_policy(data: dict[str, object]) -> list[str]:
     checks = (
         (data.get("$schema") == EXPECTED_SCHEMA, f"$schema must be {EXPECTED_SCHEMA!r}"),
         ("config:recommended" in extends, "extends must include 'config:recommended'"),
+        ("docker:pinDigests" in extends, "extends must include 'docker:pinDigests'"),
         (
             "helpers:pinGitHubActionDigests" in extends,
             "extends must include 'helpers:pinGitHubActionDigests'",
@@ -372,6 +373,11 @@ def _check_package_rules(data: dict[str, object]) -> list[str]:
         for rule in rules
     )
 
+    dockerfile_pin_digests = any(
+        rule.get("pinDigests") is True and "dockerfile" in _as_str_list(rule.get("matchManagers"))
+        for rule in rules
+    )
+
     checks = (
         (
             "requires-python" in disabled_dep_types,
@@ -380,6 +386,10 @@ def _check_package_rules(data: dict[str, object]) -> list[str]:
         (
             github_runner_disabled,
             "packageRules must disable 'github-runner' so CI runner OS labels stay manual",
+        ),
+        (
+            dockerfile_pin_digests,
+            "packageRules must set pinDigests: true for dockerfile base image updates",
         ),
         (
             not any(rule.get("automerge") is True for rule in rules),
@@ -398,6 +408,7 @@ def _check_package_rules(data: dict[str, object]) -> list[str]:
     )
     required_groups = (
         ("astral-sh/uv", "uv"),
+        ("ghcr.io/astral-sh/uv", "uv"),
         ("lycheeverse/lychee", "lychee"),
         ("DavidAnson/markdownlint-cli2", "markdownlint-cli2"),
     )
@@ -818,11 +829,16 @@ def _policy_mutations(healthy: dict[str, object]) -> list[tuple[str, dict[str, o
         ),
         ("disable-pep621", with_top("disabledManagers", value=["pep621"])),
         ("disable-github-actions", with_top("disabledManagers", value=["github-actions"])),
+        ("disable-dockerfile", with_top("disabledManagers", value=["dockerfile"])),
         ("disable-custom-regex", with_top("disabledManagers", value=["custom.regex"])),
         ("enabled-managers-regex-only", with_top("enabledManagers", value=["custom.regex"])),
         (
+            "enabled-managers-missing-dockerfile",
+            with_top("enabledManagers", value=["pep621", "github-actions", "custom.regex"]),
+        ),
+        (
             "enabled-managers-missing-regex",
-            with_top("enabledManagers", value=["pep621", "github-actions"]),
+            with_top("enabledManagers", value=["pep621", "github-actions", "dockerfile"]),
         ),
         ("enabled-managers-non-list", with_top("enabledManagers", value="pep621")),
         ("drop-requires-python-disable", drop_req_py),
@@ -931,7 +947,7 @@ def test_renovate_config_validator_catches_regressions() -> None:
     assert _validate_renovate_config_data(healthy) == []
 
     explicit_all = copy.deepcopy(healthy)
-    explicit_all["enabledManagers"] = ["pep621", "github-actions", "custom.regex"]
+    explicit_all["enabledManagers"] = ["pep621", "github-actions", "dockerfile", "custom.regex"]
     assert _validate_renovate_config_data(explicit_all) == []
 
     empty_enabled = copy.deepcopy(healthy)

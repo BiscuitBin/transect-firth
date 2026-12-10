@@ -63,6 +63,15 @@ EXPECTED_GATE_STEP_NAMES = (
     "Set up toolchain and worktree",
     "Run full check",
 )
+REQUIRED_IMAGE_JOBS: dict[str, tuple[str, str]] = {
+    "image-linux-amd64": ("ubuntu-latest", "linux/amd64"),
+    "image-linux-arm64": ("ubuntu-24.04-arm", "linux/arm64"),
+}
+EXPECTED_IMAGE_STEP_NAMES = (
+    "Check out repository",
+    "Set up uv and just",
+    "Build and smoke container image",
+)
 EXPECTED_SETUP_STEPS: tuple[tuple[str, str | None], ...] = (
     ("Set up uv", None),
     ("Set PREK_HOME", "inputs.initialize == 'true'"),
@@ -483,6 +492,118 @@ def _validate_check_step(step: dict[str, object]) -> list[str]:
     return [msg for ok, msg in checks if not ok]
 
 
+def _validate_required_image_steps(
+    job_id: str,
+    steps: list[dict[str, object]],
+    expected_platform: str,
+) -> list[str]:
+    """Validate step order, setup delegation, bash shell, and no-push image commands.
+
+    Returns:
+        Validation error messages for step-level image job regressions.
+    """
+    errors = [
+        f"required image job {job_id!r} step {idx} must not declare {key!r}"
+        for idx, step in enumerate(steps, start=1)
+        for key in ("if", "continue-on-error")
+        if key in step
+    ]
+    names = tuple(step.get("name") for step in steps)
+    if names != EXPECTED_IMAGE_STEP_NAMES:
+        errors.append(
+            f"required image job {job_id!r} steps must match {EXPECTED_IMAGE_STEP_NAMES!r}, "
+            f"got {names!r}",
+        )
+        return errors
+
+    checkout_step, setup_step, run_step = steps
+    uses_checkout = checkout_step.get("uses")
+    setup_with = _as_dict(setup_step.get("with"))
+    run_cmd = run_step.get("run")
+    expected_lines = [
+        f"just image --platform {expected_platform}",
+        f"just image-smoke --platform {expected_platform}",
+    ]
+    actual_lines = (
+        [line.strip() for line in run_cmd.splitlines() if line.strip()]
+        if isinstance(run_cmd, str)
+        else []
+    )
+    checks = (
+        (
+            isinstance(uses_checkout, str) and uses_checkout.startswith("actions/checkout@"),
+            f"required image job {job_id!r} first step must use actions/checkout",
+        ),
+        (
+            setup_step.get("uses") == "./.github/actions/setup",
+            f"required image job {job_id!r} setup step must use ./.github/actions/setup",
+        ),
+        (
+            setup_with is not None
+            and setup_with.get("python-version") == "3.15"
+            and setup_with.get("initialize") == "false",
+            (
+                f"required image job {job_id!r} setup must set python-version '3.15' and "
+                "initialize 'false'"
+            ),
+        ),
+        (
+            run_step.get("shell") == "bash",
+            f"required image job {job_id!r} build/smoke step must declare 'shell: bash'",
+        ),
+        (
+            actual_lines == expected_lines,
+            f"required image job {job_id!r} must run {expected_lines!r}, got {actual_lines!r}",
+        ),
+        (
+            not (isinstance(run_cmd, str) and "--push" in run_cmd),
+            f"required image job {job_id!r} must never push container images",
+        ),
+    )
+    errors.extend(msg for ok, msg in checks if not ok)
+    return errors
+
+
+def _validate_required_image_job(
+    job_id: str,
+    raw_job: object,
+    expected_runner: str,
+    expected_platform: str,
+) -> list[str]:
+    """Validate one required native Linux image build-and-smoke job.
+
+    Returns:
+        Validation error messages for any violated image-job invariant.
+    """
+    job = _as_dict(raw_job)
+    if job is None:
+        return [f"required image job {job_id!r} is missing or not a mapping"]
+
+    runner_msg = (
+        f"required image job {job_id!r} must bind runs-on to {expected_runner!r}, "
+        f"got {job.get('runs-on')!r}"
+    )
+    checks = (
+        (
+            "strategy" not in job,
+            f"required image job {job_id!r} must be a standalone job without strategy/matrix",
+        ),
+        ("if" not in job, f"required image job {job_id!r} must not declare a conditional 'if:'"),
+        (
+            "continue-on-error" not in job,
+            f"required image job {job_id!r} must not declare 'continue-on-error'",
+        ),
+        (job.get("runs-on") == expected_runner, runner_msg),
+    )
+    errors = [msg for ok, msg in checks if not ok]
+    steps = _as_step_list(job.get("steps"))
+    if steps is None:
+        errors.append(f"required image job {job_id!r} must define a steps sequence")
+        return errors
+    errors.extend(_validate_required_image_steps(job_id, steps, expected_platform))
+    return errors
+
+
 def _validate_ci_check_job(raw_check: object) -> list[str]:
     """Validate the single required `check` summary job derives its verdict from `needs.*.result`.
 
@@ -494,7 +615,8 @@ def _validate_ci_check_job(raw_check: object) -> list[str]:
         return ["workflow must define summary job 'check'"]
 
     needs = _normalize_needs(check.get("needs"))
-    missing_needs = sorted(set(REQUIRED_GATE_JOBS) - set(needs))
+    required_needs = set(REQUIRED_GATE_JOBS) | set(REQUIRED_IMAGE_JOBS)
+    missing_needs = sorted(required_needs - set(needs))
     checks = (
         (check.get("name") == "check", "check job must set name: check"),
         (check.get("if") == "always()", "check job must set job-level 'if: always()'"),
@@ -514,7 +636,7 @@ def _validate_ci_check_job(raw_check: object) -> list[str]:
 
 
 def _validate_ci_workflow_text(text: str) -> list[str]:
-    """Parse and validate a CI workflow YAML document against all ticket 09 invariants.
+    """Parse and validate a CI workflow YAML document against all ticket 09 and 13 invariants.
 
     Returns:
         List of all validation error messages (empty when valid).
@@ -544,6 +666,15 @@ def _validate_ci_workflow_text(text: str) -> list[str]:
                 jobs.get(job_id),
                 expected_runner,
                 expected_python,
+            ),
+        )
+    for job_id, (expected_runner, expected_platform) in REQUIRED_IMAGE_JOBS.items():
+        errors.extend(
+            _validate_required_image_job(
+                job_id,
+                jobs.get(job_id),
+                expected_runner,
+                expected_platform,
             ),
         )
     errors.extend(_validate_ci_check_job(jobs.get("check")))
@@ -1121,6 +1252,38 @@ def _ci_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
             ),
         ),
         ("unpin-checkout", _unpin_external_action(healthy, "actions/checkout")),
+        ("drop-image-amd64-from-needs", healthy.replace("      - image-linux-amd64\n", "")),
+        ("drop-image-arm64-from-needs", healthy.replace("      - image-linux-arm64\n", "")),
+        (
+            "rebind-image-arm64-runner-to-x86",
+            healthy.replace(
+                "  image-linux-arm64:\n    name: image (linux/arm64)\n"
+                "    runs-on: ubuntu-24.04-arm",
+                "  image-linux-arm64:\n    name: image (linux/arm64)\n    runs-on: ubuntu-latest",
+            ),
+        ),
+        (
+            "image-job-push-flag",
+            healthy.replace(
+                "just image --platform linux/amd64",
+                "just image --platform linux/amd64 --push",
+            ),
+        ),
+        (
+            "image-job-conditional-if",
+            healthy.replace(
+                "  image-linux-amd64:\n",
+                "  image-linux-amd64:\n    if: github.event_name != 'pull_request'\n",
+            ),
+        ),
+        (
+            "image-step-missing-shell",
+            healthy.replace(
+                "      - name: Build and smoke container image\n        shell: bash\n",
+                "      - name: Build and smoke container image\n",
+                1,
+            ),
+        ),
     )
 
 
@@ -1324,8 +1487,8 @@ def test_ci_workflow_allows_future_jobs_and_enforces_checkout_safety() -> None:
         "        run: just image-smoke\n\n"
     )
     block_needs = healthy.replace("  check:\n", f"{extra_job}  check:\n").replace(
-        "      - macos-arm64-py315\n",
-        "      - macos-arm64-py315\n      - image\n",
+        "      - image-linux-arm64\n",
+        "      - image-linux-arm64\n      - image\n",
     )
     assert _validate_ci_workflow_text(block_needs) == []
 
@@ -1335,9 +1498,11 @@ def test_ci_workflow_allows_future_jobs_and_enforces_checkout_safety() -> None:
         "      - linux-x86_64-py315\n"
         "      - linux-aarch64-py315\n"
         "      - macos-arm64-py315\n"
+        "      - image-linux-amd64\n"
+        "      - image-linux-arm64\n"
         "      - image\n",
         "    needs: [linux-x86_64-py314, linux-x86_64-py315, "
-        "linux-aarch64-py315, macos-arm64-py315, image]\n",
+        "linux-aarch64-py315, macos-arm64-py315, image-linux-amd64, image-linux-arm64, image]\n",
     )
     assert _validate_ci_workflow_text(flow_needs) == []
 

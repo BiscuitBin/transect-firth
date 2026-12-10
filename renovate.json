@@ -2,6 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
+    "docker:pinDigests",
     "helpers:pinGitHubActionDigests",
     "schedule:earlyMondays"
   ],
@@ -52,9 +53,17 @@
       "enabled": false
     },
     {
-      "description": "Group astral-sh/uv across pyproject.toml [tool.uv] required-version and .github/actions/setup/action.yml.",
+      "description": "Keep container base and builder images digest-pinned in Dockerfile under the same early-Monday Dependency Dashboard approval policy.",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "pinDigests": true
+    },
+    {
+      "description": "Group uv across pyproject.toml [tool.uv] required-version, .github/actions/setup/action.yml, and Dockerfile.",
       "matchPackageNames": [
-        "astral-sh/uv"
+        "astral-sh/uv",
+        "ghcr.io/astral-sh/uv"
       ],
       "groupName": "uv"
     },

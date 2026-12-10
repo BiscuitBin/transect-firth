@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from types import ModuleType
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+CHECK_HADOLINT_SCRIPT = REPO_ROOT / "scripts" / "check_hadolint.py"
 CHECK_TOML_SCRIPT = REPO_ROOT / "scripts" / "check_toml.py"
 INSTALL_HOOKS_SCRIPT = REPO_ROOT / "scripts" / "install_hooks.py"
 SECRET_SCAN_SCRIPT = REPO_ROOT / "scripts" / "secret_scan.py"
@@ -67,6 +68,7 @@ REQUIRED_REPORT_HOOK_IDS = (
     "lychee",
     "shellcheck",
     "actionlint",
+    "hadolint",
 )
 
 
@@ -258,12 +260,14 @@ async def _init_full_repo_for_gate(repo: Path) -> Path:
     await anyio.Path(repo).mkdir(parents=True, exist_ok=True)
     await _run_git_clean(repo, "init")
     for rel in (
+        ".dockerignore",
         ".editorconfig",
         ".gitignore",
         ".markdownlint-cli2.jsonc",
         ".pre-commit-config.yaml",
         ".pre-commit-fix.yaml",
         ".python-version",
+        "Dockerfile",
         "Justfile",
         "LICENSE",
         "_typos.toml",
@@ -2414,3 +2418,110 @@ async def test_toml_check_rejects_glob_metacharacter_staged_paths(tmp_path: Path
     assert star_proc.returncode != 0
     assert "glob metacharacter" in star_out
     assert "a_untracked.toml" not in star_out
+
+
+def test_parse_hadolint_pin_and_warm_verify_digests(tmp_path: Path) -> None:
+    """`parse_hadolint_pin` and `warm_hadolint` enforce SHA-pinned revs and exact binary hashes."""
+    mod = _load_install_hooks_module()
+    rev, version = mod.parse_hadolint_pin(REPO_ROOT / ".pre-commit-config.yaml")
+    assert COMMIT_SHA_RE.match(rev)
+    assert re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", version)
+
+    bad_cfg = tmp_path / ".pre-commit-config.yaml"
+    bad_cfg.write_text(
+        "repos:\n  - repo: https://github.com/hadolint/hadolint\n    rev: v2.16.1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="expected 40-hex rev"):
+        mod.parse_hadolint_pin(bad_cfg)
+
+    binary_bytes = b"#!/bin/sh\necho hadolint-test\n"
+    good_asset = mod.HadolintReleaseAsset(
+        asset_name="hadolint-test",
+        binary_sha256=hashlib.sha256(binary_bytes).hexdigest(),
+    )
+    cache_dir = tmp_path / "cache"
+    dest = cache_dir / "tools" / "hadolint" / version / "hadolint"
+    url = f"https://github.com/hadolint/hadolint/releases/download/v{version}/hadolint-test"
+    opener = _FakeHttpsOpener(binary_bytes)
+
+    with pytest.raises(RuntimeError, match="hadolint binary SHA-256 mismatch"):
+        mod.provision_hadolint_from_url(
+            url,
+            dest,
+            mod.HadolintReleaseAsset(asset_name="hadolint-test", binary_sha256="f" * 64),
+            opener=opener,
+        )
+    assert not dest.exists()
+
+    installed = mod.warm_hadolint(
+        REPO_ROOT,
+        cache_dir,
+        download_url=url,
+        asset=good_asset,
+        opener=opener,
+    )
+    assert installed == dest
+    assert dest.read_bytes() == binary_bytes
+    assert os.access(dest, os.X_OK)
+    assert (
+        mod.verify_hadolint_binary(cache_dir, version, expected_sha256=good_asset.binary_sha256)
+        == dest
+    )
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        mod.verify_hadolint_binary(cache_dir, version, expected_sha256="0" * 64)
+
+
+@pytest.mark.anyio
+async def test_hadolint_check_fails_closed_strips_env_and_catches_violation(
+    tmp_path: Path,
+) -> None:
+    """`check_hadolint.py` fails closed on bad cache, ignores `HADOLINT_*`, and catches errors."""
+    empty_cache = tmp_path / "empty-prek-cache"
+    empty_cache.mkdir()
+
+    missing = await _run_proc(
+        [sys.executable, str(CHECK_HADOLINT_SCRIPT), str(REPO_ROOT / "Dockerfile")],
+        cwd=REPO_ROOT,
+        extra_env={"PREK_HOME": str(empty_cache)},
+    )
+    assert missing.returncode == 1
+    assert "missing verified hadolint" in (missing.stdout + missing.stderr).lower()
+
+    mod = _load_install_hooks_module()
+    _, version = mod.parse_hadolint_pin(REPO_ROOT / ".pre-commit-config.yaml")
+    bogus_dir = empty_cache / "tools" / "hadolint" / version
+    bogus_dir.mkdir(parents=True)
+    bogus = bogus_dir / "hadolint"
+    bogus.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    bogus.chmod(0o755)
+
+    tampered = await _run_proc(
+        [sys.executable, str(INSTALL_HOOKS_SCRIPT), "--verify-hadolint"],
+        cwd=REPO_ROOT,
+        extra_env={"PREK_HOME": str(empty_cache)},
+    )
+    assert tampered.returncode == 1
+    assert "sha-256 mismatch" in (tampered.stdout + tampered.stderr).lower()
+
+    # Deliberate violation must fail even when HADOLINT_NOFAIL=1 and HADOLINT_IGNORE=DL3007.
+    bad_dockerfile = tmp_path / "Dockerfile"
+    bad_dockerfile.write_text("FROM ubuntu:latest\n", encoding="utf-8")
+    viol = await _run_proc(
+        [sys.executable, str(CHECK_HADOLINT_SCRIPT), "--cwd", str(tmp_path), str(bad_dockerfile)],
+        cwd=REPO_ROOT,
+        extra_env={
+            "HADOLINT_NOFAIL": "1",
+            "HADOLINT_IGNORE": "DL3007",
+            "HADOLINT_FAILURE_THRESHOLD": "none",
+        },
+    )
+    assert viol.returncode != 0
+    assert "DL3007" in (viol.stdout + viol.stderr)
+
+    # The real repository Dockerfile passes cleanly offline without Docker.
+    clean = await _run_proc(
+        [sys.executable, str(CHECK_HADOLINT_SCRIPT), str(REPO_ROOT / "Dockerfile")],
+        cwd=REPO_ROOT,
+    )
+    assert clean.returncode == 0, clean.stdout + clean.stderr
