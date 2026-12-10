@@ -167,12 +167,12 @@ def _extract_prek_pins(config_path: Path) -> list[tuple[str, str, str]]:
 
 
 def _check_required_managers_enabled(data: dict[str, object]) -> list[str]:
-    """Ensure required managers (`pep621`, `github-actions`, `custom.regex`) stay enabled.
+    """Ensure required managers (`pep621`, `github-actions`, `dockerfile`, `custom.regex`) stay on.
 
     Returns:
         Validation error messages for disabled or omitted required managers.
     """
-    required = ("pep621", "github-actions", "custom.regex")
+    required = ("pep621", "github-actions", "dockerfile", "custom.regex")
     errors: list[str] = []
     disabled = _as_str_list(data.get("disabledManagers"))
     errors.extend(
@@ -244,6 +244,7 @@ def _check_top_level_policy(data: dict[str, object]) -> list[str]:
     checks = (
         (data.get("$schema") == EXPECTED_SCHEMA, f"$schema must be {EXPECTED_SCHEMA!r}"),
         ("config:recommended" in extends, "extends must include 'config:recommended'"),
+        ("docker:pinDigests" in extends, "extends must include 'docker:pinDigests'"),
         (
             "helpers:pinGitHubActionDigests" in extends,
             "extends must include 'helpers:pinGitHubActionDigests'",
@@ -372,6 +373,11 @@ def _check_package_rules(data: dict[str, object]) -> list[str]:
         for rule in rules
     )
 
+    dockerfile_pin_digests = any(
+        rule.get("pinDigests") is True and "dockerfile" in _as_str_list(rule.get("matchManagers"))
+        for rule in rules
+    )
+
     checks = (
         (
             "requires-python" in disabled_dep_types,
@@ -380,6 +386,10 @@ def _check_package_rules(data: dict[str, object]) -> list[str]:
         (
             github_runner_disabled,
             "packageRules must disable 'github-runner' so CI runner OS labels stay manual",
+        ),
+        (
+            dockerfile_pin_digests,
+            "packageRules must set pinDigests: true for dockerfile base image updates",
         ),
         (
             not any(rule.get("automerge") is True for rule in rules),
@@ -398,6 +408,7 @@ def _check_package_rules(data: dict[str, object]) -> list[str]:
     )
     required_groups = (
         ("astral-sh/uv", "uv"),
+        ("ghcr.io/astral-sh/uv", "uv"),
         ("lycheeverse/lychee", "lychee"),
         ("DavidAnson/markdownlint-cli2", "markdownlint-cli2"),
     )
@@ -685,8 +696,62 @@ def _check_rust_just_manager(managers: list[dict[str, object]], repo_root: Path)
     return errors
 
 
+def _check_dockerfile_tag_comment_manager(
+    managers: list[dict[str, object]],
+    repo_root: Path,
+) -> list[str]:
+    """Verify `dockerfile-tag-comment` tracks `Dockerfile`'s `# ghcr.io/astral-sh/uv tag:` line.
+
+    Returns:
+        Validation error messages if `dockerfile-tag-comment` tracking is missing or misconfigured.
+    """
+    dockerfile_text = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    expected_uv = (
+        tomllib.loads(pyproject_text)["tool"]["uv"]["required-version"].removeprefix("==").strip()
+    )
+    tag_mgrs = [mgr for mgr in managers if mgr.get("depTypeTemplate") == "dockerfile-tag-comment"]
+    if len(tag_mgrs) != 1:
+        return [f"expected exactly 1 dockerfile-tag-comment customManager, found {len(tag_mgrs)}"]
+
+    mgr = tag_mgrs[0]
+    errors: list[str] = []
+    if mgr.get("depNameTemplate") != "ghcr.io/astral-sh/uv":
+        errors.append("dockerfile-tag-comment depNameTemplate must be 'ghcr.io/astral-sh/uv'")
+    if mgr.get("datasourceTemplate") != "docker":
+        errors.append("dockerfile-tag-comment datasourceTemplate must be 'docker'")
+    if mgr.get("versioningTemplate") != "semver":
+        errors.append("dockerfile-tag-comment versioningTemplate must be 'semver'")
+
+    extract_raw = mgr.get("extractVersionTemplate")
+    if not isinstance(extract_raw, str):
+        errors.append("dockerfile-tag-comment must set extractVersionTemplate")
+    else:
+        extract_pat = re.compile(_re2_to_python_regex(extract_raw))
+        ok = extract_pat.search(expected_uv)
+        if ok is None or ok.group("version") != expected_uv:
+            errors.append(
+                f"dockerfile-tag-comment extractVersionTemplate must accept {expected_uv!r}",
+            )
+        errors.extend(
+            f"dockerfile-tag-comment extractVersionTemplate must ignore {rejected!r}"
+            for rejected in (f"{expected_uv}-alpine", f"{expected_uv}-debian-slim", "latest")
+            if extract_pat.search(rejected) is not None
+        )
+
+    matches = _match_manager_against_file(mgr, "Dockerfile", dockerfile_text)
+    if len(matches) != 1 or matches[0].groupdict().get("currentValue") != expected_uv:
+        errors.append(
+            f"dockerfile-tag-comment did not match exact uv tag {expected_uv!r} in Dockerfile",
+        )
+    decoy = "# cgr.dev/chainguard/wolfi-base tag: latest\n"
+    if _match_manager_against_file(mgr, "Dockerfile", decoy):
+        errors.append("dockerfile-tag-comment must not match non-uv tag comments")
+    return errors
+
+
 def _check_custom_managers(data: dict[str, object], repo_root: Path) -> list[str]:
-    """Verify all custom regex managers for `uv`, prek hooks, `lychee`, `taplo`, and `rust-just`.
+    """Verify all custom regex managers for tool pins, prek hooks, and Dockerfile comments.
 
     Returns:
         Validation error messages across all custom regex managers.
@@ -704,6 +769,7 @@ def _check_custom_managers(data: dict[str, object], repo_root: Path) -> list[str
     errors.extend(_check_lychee_version_manager(managers, repo_root))
     errors.extend(_check_taplo_version_manager(managers, repo_root))
     errors.extend(_check_rust_just_manager(managers, repo_root))
+    errors.extend(_check_dockerfile_tag_comment_manager(managers, repo_root))
     return errors
 
 
@@ -818,11 +884,16 @@ def _policy_mutations(healthy: dict[str, object]) -> list[tuple[str, dict[str, o
         ),
         ("disable-pep621", with_top("disabledManagers", value=["pep621"])),
         ("disable-github-actions", with_top("disabledManagers", value=["github-actions"])),
+        ("disable-dockerfile", with_top("disabledManagers", value=["dockerfile"])),
         ("disable-custom-regex", with_top("disabledManagers", value=["custom.regex"])),
         ("enabled-managers-regex-only", with_top("enabledManagers", value=["custom.regex"])),
         (
+            "enabled-managers-missing-dockerfile",
+            with_top("enabledManagers", value=["pep621", "github-actions", "custom.regex"]),
+        ),
+        (
             "enabled-managers-missing-regex",
-            with_top("enabledManagers", value=["pep621", "github-actions"]),
+            with_top("enabledManagers", value=["pep621", "github-actions", "dockerfile"]),
         ),
         ("enabled-managers-non-list", with_top("enabledManagers", value="pep621")),
         ("drop-requires-python-disable", drop_req_py),
@@ -839,7 +910,13 @@ def _custom_manager_mutations(healthy: dict[str, object]) -> list[tuple[str, dic
         List of `(label, mutated_config)` pairs.
     """
     mutations: list[tuple[str, dict[str, object]]] = []
-    for drop_dep_type in ("uv-required-version", "prek-hook", "lychee-version", "taplo-version"):
+    for drop_dep_type in (
+        "uv-required-version",
+        "prek-hook",
+        "lychee-version",
+        "taplo-version",
+        "dockerfile-tag-comment",
+    ):
         cloned = copy.deepcopy(healthy)
         cloned["customManagers"] = [
             mgr
@@ -913,6 +990,7 @@ def test_custom_manager_auto_replace_templates_round_trip() -> None:
         ("depTypeTemplate", "lychee-version", ".pre-commit-config.yaml"),
         ("depTypeTemplate", "taplo-version", "scripts/install_hooks.py"),
         ("depNameTemplate", "rust-just", ".github/actions/setup/action.yml"),
+        ("depTypeTemplate", "dockerfile-tag-comment", "Dockerfile"),
     )
     for key, selector, rel in targets:
         mgr = next(m for m in managers if m.get(key) == selector)
@@ -931,7 +1009,7 @@ def test_renovate_config_validator_catches_regressions() -> None:
     assert _validate_renovate_config_data(healthy) == []
 
     explicit_all = copy.deepcopy(healthy)
-    explicit_all["enabledManagers"] = ["pep621", "github-actions", "custom.regex"]
+    explicit_all["enabledManagers"] = ["pep621", "github-actions", "dockerfile", "custom.regex"]
     assert _validate_renovate_config_data(explicit_all) == []
 
     empty_enabled = copy.deepcopy(healthy)

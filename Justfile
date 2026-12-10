@@ -106,6 +106,7 @@ spec-gate *paths:
 # Run all pre-commit hooks across the repository without modifying files.
 lint:
     uv run --frozen python scripts/install_hooks.py --verify-lychee
+    uv run --frozen python scripts/install_hooks.py --verify-hadolint
     TRANSECT_FIRTH_HOOK_SCOPE=tracked uv run --frozen prek run --config .pre-commit-config.yaml --all-files
 
 # Run the test suite (uncovered, for quick local iteration).
@@ -167,3 +168,15 @@ check:
 # Check locked dependencies for known vulnerabilities (requires network; excluded from check).
 audit:
     uv audit --locked
+
+# -------------------------------------------------------------- container ---
+
+# Build the container image from the wheel and locked runtime dependencies (excluded from check).
+image *args:
+    sh scripts/check_uv_version.sh
+    uv run --no-project python scripts/container_image.py build ${1+"$@"}
+
+# Smoke-test a built container image for version, non-root user, and hygiene (excluded from check).
+image-smoke *args:
+    sh scripts/check_uv_version.sh
+    uv run --no-project python scripts/container_image.py smoke ${1+"$@"}

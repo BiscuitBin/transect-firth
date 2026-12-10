@@ -2,6 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
+    "docker:pinDigests",
     "helpers:pinGitHubActionDigests",
     "schedule:earlyMondays"
   ],
@@ -52,9 +53,17 @@
       "enabled": false
     },
     {
-      "description": "Group astral-sh/uv across pyproject.toml [tool.uv] required-version and .github/actions/setup/action.yml.",
+      "description": "Keep container base and builder images digest-pinned in Dockerfile under the same early-Monday Dependency Dashboard approval policy.",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "pinDigests": true
+    },
+    {
+      "description": "Group uv across pyproject.toml [tool.uv] required-version, .github/actions/setup/action.yml, and Dockerfile.",
       "matchPackageNames": [
-        "astral-sh/uv"
+        "astral-sh/uv",
+        "ghcr.io/astral-sh/uv"
       ],
       "groupName": "uv"
     },
@@ -228,6 +237,22 @@
       "extractVersionTemplate": "^(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)(?:\\.post[0-9]+)?$",
       "versioningTemplate": "pep440",
       "autoReplaceStringTemplate": "{{{indentation}}}allium_version = \"{{{newValue}}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Keep the tag comment above Dockerfile's ghcr.io/astral-sh/uv stage synchronized with its FROM tag.",
+      "managerFilePatterns": [
+        "/^Dockerfile$/"
+      ],
+      "matchStrings": [
+        "(?m)^# ghcr\\.io/astral-sh/uv tag: (?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "depNameTemplate": "ghcr.io/astral-sh/uv",
+      "depTypeTemplate": "dockerfile-tag-comment",
+      "datasourceTemplate": "docker",
+      "extractVersionTemplate": "^(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)$",
+      "versioningTemplate": "semver",
+      "autoReplaceStringTemplate": "# ghcr.io/astral-sh/uv tag: {{{newValue}}}"
     }
   ]
 }

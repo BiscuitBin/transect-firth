@@ -1,0 +1,3 @@
+# Deny everything by default; `just image` builds from an isolated temporary directory
+# containing only the built wheel and exported locked runtime requirements.
+*

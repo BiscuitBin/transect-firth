@@ -20,11 +20,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Each required platform/Python combination is a separately named job rather
-# than a matrix job, so `check` derives its verdict directly from GitHub
-# Actions `needs.*.result` with no shared artifact signals across re-run
+# Each required platform/Python and container-image target is a separately named
+# job rather than a matrix job, so `check` derives its verdict directly from
+# GitHub Actions `needs.*.result` with no shared artifact signals across re-run
 # attempts and no artifact expiration on failed-jobs-only retries. Every job
-# delegates setup to `./.github/actions/setup` and runs only `just check`.
+# delegates setup to `./.github/actions/setup`: the four gate jobs run only
+# `just check`, and the two native Linux image jobs build and smoke the image.
 jobs:
   linux-x86_64-py314:
     name: linux-x86_64 (py3.14)
@@ -90,6 +91,46 @@ jobs:
       - name: Run full check
         run: just check
 
+  image-linux-amd64:
+    name: image (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv and just
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.15'
+          initialize: 'false'
+      - name: Build and smoke container image
+        shell: bash
+        run: |
+          just image --platform linux/amd64
+          just image-smoke --platform linux/amd64
+
+  image-linux-arm64:
+    name: image (linux/arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv and just
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.15'
+          initialize: 'false'
+      - name: Build and smoke container image
+        shell: bash
+        run: |
+          just image --platform linux/arm64
+          just image-smoke --platform linux/arm64
+
   # The single required status check for `main` (ticket 10). `if: always()`
   # ensures it runs even when a needed job fails, is cancelled, or is skipped
   # (otherwise GitHub skips `check`, and branch protection treats a skipped
@@ -102,6 +143,8 @@ jobs:
       - linux-x86_64-py315
       - linux-aarch64-py315
       - macos-arm64-py315
+      - image-linux-amd64
+      - image-linux-arm64
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

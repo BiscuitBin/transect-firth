@@ -166,3 +166,16 @@ repos:
     hooks:
       - id: actionlint
         files: ^\.github/workflows/.*\.ya?ml$
+
+  # Run the checksum-verified hadolint binary provisioned by `just initialize` so
+  # linting needs neither Docker nor the network at commit or `just check` time.
+  - repo: https://github.com/hadolint/hadolint
+    rev: 362774a60f0f9bec4aabb7c6c367a7c40630ee00 # v2.16.1
+    hooks:
+      - id: hadolint
+        name: hadolint (Dockerfiles)
+        entry: uv run --frozen --offline --no-sync python scripts/check_hadolint.py
+        language: system
+        args: []
+        types: [file]
+        files: (^|/)((Dockerfile|Containerfile)([.-].*)?|.*\.(Dockerfile|Containerfile))$

@@ -56,20 +56,32 @@ Run `just initialize` again afterwards to return `.venv` to the default Python 3
 Automated dependency updates arrive through [Renovate](renovate.json) on an early-Monday UTC schedule (`schedule:earlyMondays` with `updateNotScheduled: false`). Every update — regular dependency bumps, weekly [uv.lock](uv.lock) lockfile maintenance, and `vulnerabilityAlerts` suggestions — waits on the GitHub **Dependency Dashboard** issue for explicit maintainer approval before Renovate opens a pull request, and nothing merges automatically (`automerge: false`). Note that checking a Dependency Dashboard approval checkbox is an explicit schedule override in Renovate (opening that approved PR promptly rather than waiting for the next Monday window; see [decision 0009](docs/decisions/0009-vulnerability-audit-and-renovate.md)). Renovate tracks:
 
 - Python runtime dependencies, dev dependencies, and the `hatchling` build-backend pin in [pyproject.toml](pyproject.toml), plus [uv.lock](uv.lock);
-- `uv` across `[tool.uv] required-version` in [pyproject.toml](pyproject.toml) and `astral-sh/setup-uv` in [.github/actions/setup/action.yml](.github/actions/setup/action.yml) (grouped together);
+- `uv` across `[tool.uv] required-version` in [pyproject.toml](pyproject.toml), `astral-sh/setup-uv` in [.github/actions/setup/action.yml](.github/actions/setup/action.yml), and `ghcr.io/astral-sh/uv` in [Dockerfile](Dockerfile) (grouped together);
 - `alliumpy` across [pyproject.toml](pyproject.toml) and [docs/specs/spec-gate.toml](docs/specs/spec-gate.toml) (grouped together);
 - third-party `prek` hook commit SHAs (preserving `# vX.Y.Z` comments) in [.pre-commit-config.yaml](.pre-commit-config.yaml) and [.pre-commit-fix.yaml](.pre-commit-fix.yaml), with `markdownlint-cli2` grouped across both configs;
 - `LYCHEE_VERSION` in [.pre-commit-config.yaml](.pre-commit-config.yaml) (grouped with the `lycheeverse/lychee` hook commit) and `TAPLO_VERSION` in [scripts/install_hooks.py](scripts/install_hooks.py);
+- container base and builder image digests in [Dockerfile](Dockerfile) (`cgr.dev/chainguard/wolfi-base` and `ghcr.io/astral-sh/uv`, digest-pinned via `docker:pinDigests`);
 - GitHub Actions commit digests across `.github/`;
 - the pinned `rust-just` version in [.github/actions/setup/action.yml](.github/actions/setup/action.yml).
 
-`requires-python` in [pyproject.toml](pyproject.toml), [.python-version](.python-version) ([decision 0002](docs/decisions/0002-python-floor.md)), and GitHub-hosted runner OS labels in [.github/workflows/ci.yml](.github/workflows/ci.yml) (`github-runner`, such as `ubuntu-24.04-arm`) are moved by hand only. When Renovate opens an update PR for `lycheeverse/lychee` or `tamasfe/taplo`, update the pinned archive and binary SHA-256 checksums in [scripts/install_hooks.py](scripts/install_hooks.py) on that PR before merging so `just initialize` and CI verification succeed.
+`requires-python` in [pyproject.toml](pyproject.toml), [.python-version](.python-version) ([decision 0002](docs/decisions/0002-python-floor.md)), and GitHub-hosted runner OS labels in [.github/workflows/ci.yml](.github/workflows/ci.yml) (`github-runner`, such as `ubuntu-24.04-arm`) are moved by hand only. When Renovate opens an update PR for `lycheeverse/lychee`, `tamasfe/taplo`, or `hadolint/hadolint`, update the pinned archive and binary SHA-256 checksums in [scripts/install_hooks.py](scripts/install_hooks.py) on that PR before merging so `just initialize` and CI verification succeed.
 
 To update Python dependencies manually, edit [pyproject.toml](pyproject.toml), then run `just lock` (requires network) followed by `just sync` and `just check`. Never edit [uv.lock](uv.lock) by hand. See [decision 0003](docs/decisions/0003-dependency-pinning-policy.md) and [decision 0009](docs/decisions/0009-vulnerability-audit-and-renovate.md) for the pinning and update policy.
 
 ### Vulnerability audits
 
 Run `just audit` (`uv audit --locked`, requires network) to check locked dependencies in [uv.lock](uv.lock) for known vulnerabilities. Because `just check` is offline-only, `just audit` stays outside `just check` and runs in [.github/workflows/audit.yml](.github/workflows/audit.yml) on pull requests, weekly on Mondays, and on demand (`workflow_dispatch`) as a non-required check (`check` in [.github/workflows/ci.yml](.github/workflows/ci.yml) remains the single required status check).
+
+### Container image build and smoke test
+
+Run `just image` and `just image-smoke` (requires Docker with Buildx and network; excluded from offline `just check`) to build the multi-stage Wolfi container image from the built wheel and locked runtime dependencies and verify `transect-firth --version`, non-root execution, and image hygiene:
+
+```sh
+just image
+just image-smoke
+```
+
+`just image` defaults to the host Linux architecture (`linux/amd64` or `linux/arm64`) and accepts `--platform linux/amd64`, `--platform linux/arm64`, or `--platform linux/amd64,linux/arm64` (plus `--wheel`, `--dist-dir`, `--tag`, and `--oci-layout`). Multi-platform builds (`--platform linux/amd64,linux/arm64`) can export a single multi-arch OCI archive via `--oci-layout PATH` (loading a multi-platform index directly via `--load` requires a containerd-enabled Docker daemon). CI builds and smokes both `linux/amd64` and `linux/arm64` natively as part of the required `check` gate without pushing. See [decision 0012](docs/decisions/0012-container-image.md).
 
 ## Secondary worktrees
 
