@@ -261,10 +261,10 @@
         "/^\\.github/workflows/release\\.yml$/"
       ],
       "matchStrings": [
-        "(?m)^(?<indentation>[ \\t]*(?:[A-Za-z0-9_-]+):[ \\t]+(?:image=)?)(?<depName>[a-z0-9.-]+(?:/[a-z0-9._-]+)+):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[0-9a-f]{64})[ \\t]*$"
+        "(?<depName>(?:gcr\\.io|docker\\.io|ghcr\\.io|cgr\\.dev)/[a-z0-9._-]+(?:/[a-z0-9._-]+)+):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[0-9a-f]{64})"
       ],
       "datasourceTemplate": "docker",
-      "autoReplaceStringTemplate": "{{{indentation}}}{{{depName}}}:{{{newValue}}}@{{{newDigest}}}"
+      "autoReplaceStringTemplate": "{{{depName}}}:{{{newValue}}}@{{{newDigest}}}"
     }
   ]
 }

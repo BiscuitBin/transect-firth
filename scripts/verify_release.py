@@ -37,7 +37,9 @@ _SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
-_LINK_REF_RE = re.compile(r"^\[[^\]]+\]:\s+\S+")
+_LINK_REF_RE = re.compile(
+    r"^\[(?:Unreleased|(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\]:\s+\S+",
+)
 
 _INDEX_MEDIA_TYPES = frozenset(
     {
@@ -365,6 +367,57 @@ def _validate_changelog_heading(line: str, version: str) -> None:
         raise ReleaseVerifyError(msg) from exc
 
 
+def _update_fence_state(line: str, *, in_fence: bool, fence_char: str) -> tuple[bool, str, bool]:
+    """Track Markdown fenced code blocks while scanning changelog lines.
+
+    Returns:
+        Tuple of `(new_in_fence, new_fence_char, is_fence_line)`.
+    """
+    stripped = line.lstrip()
+    if not in_fence and stripped.startswith(("```", "~~~")):
+        return True, stripped[0], True
+    if in_fence and stripped.startswith(fence_char * 3):
+        return False, "", True
+    return in_fence, fence_char, False
+
+
+def _collect_changelog_sections(lines: Sequence[str], version: str) -> list[list[str]]:
+    """Scan changelog lines outside fenced code blocks and collect sections for `version`.
+
+    Returns:
+        List of section body line lists matching `## [<version>] - YYYY-MM-DD`.
+    """
+    version_prefix = f"## [{version}]"
+    matched_sections: list[list[str]] = []
+    collecting = False
+    in_fence = False
+    fence_char = ""
+    current_lines: list[str] = []
+
+    for line in lines:
+        in_fence, fence_char, is_fence_line = _update_fence_state(
+            line,
+            in_fence=in_fence,
+            fence_char=fence_char,
+        )
+        if not is_fence_line and not in_fence:
+            if collecting and (line.startswith("## ") or _LINK_REF_RE.match(line)):
+                matched_sections.append(current_lines)
+                current_lines = []
+                collecting = False
+            if line.startswith(version_prefix):
+                _validate_changelog_heading(line, version)
+                collecting = True
+                current_lines = []
+                continue
+        if collecting:
+            current_lines.append(line)
+
+    if collecting:
+        matched_sections.append(current_lines)
+    return matched_sections
+
+
 def _extract_changelog_section(changelog_path: Path, version: str) -> str | None:
     """Extract the unique dated `## [<version>] - YYYY-MM-DD` section from `CHANGELOG.md`.
 
@@ -379,29 +432,10 @@ def _extract_changelog_section(changelog_path: Path, version: str) -> str | None
         msg = f"CHANGELOG.md not found at {changelog_path}"
         raise ReleaseVerifyError(msg)
 
-    version_prefix = f"## [{version}]"
-    matched_sections: list[list[str]] = []
-    collecting = False
-    current_lines: list[str] = []
-
-    for line in changelog_path.read_text(encoding="utf-8").splitlines():
-        if collecting and (line.startswith("## ") or _LINK_REF_RE.match(line)):
-            matched_sections.append(current_lines)
-            current_lines = []
-            collecting = False
-
-        if line.startswith(version_prefix):
-            _validate_changelog_heading(line, version)
-            collecting = True
-            current_lines = []
-            continue
-
-        if collecting:
-            current_lines.append(line)
-
-    if collecting:
-        matched_sections.append(current_lines)
-
+    matched_sections = _collect_changelog_sections(
+        changelog_path.read_text(encoding="utf-8").splitlines(),
+        version,
+    )
     if len(matched_sections) > 1:
         msg = f"CHANGELOG.md contains {len(matched_sections)} sections for version {version}"
         raise ReleaseVerifyError(msg)
@@ -629,11 +663,29 @@ def _verify_platform_manifest(
     if not isinstance(config, dict):
         msg = f"platform {platform_name}: manifest missing config descriptor"
         raise ReleaseVerifyError(msg)
-    _verify_oci_blob(
+    config_blob = _verify_oci_blob(
         oci_dir,
         {str(k): v for k, v in config.items()},
         label=f"config ({platform_name})",
     )
+    config_obj = _read_json_object(config_blob, label=f"config ({platform_name})")
+    cfg_os = config_obj.get("os")
+    cfg_arch = config_obj.get("architecture")
+    cfg_variant = config_obj.get("variant")
+    if isinstance(cfg_os, str) and isinstance(cfg_arch, str):
+        has_variant = len(platform_name.split("/")) > EXPECTED_PLATFORM_COUNT
+        actual_platform = f"{cfg_os}/{cfg_arch}"
+        if isinstance(cfg_variant, str) and cfg_variant and has_variant:
+            actual_platform = f"{actual_platform}/{cfg_variant}"
+        if actual_platform != platform_name:
+            msg = (
+                f"platform {platform_name}: config JSON declares {actual_platform!r}, "
+                f"expected {platform_name!r}"
+            )
+            raise ReleaseVerifyError(msg)
+    else:
+        msg = f"platform {platform_name}: config JSON missing string os/architecture"
+        raise ReleaseVerifyError(msg)
 
     layers = manifest.get("layers")
     if not isinstance(layers, list) or not layers:
@@ -780,8 +832,12 @@ def _extract_validated_tar_member(
     if member.name.startswith("/") or "\\" in member.name or ".." in Path(member.name).parts:
         msg = f"OCI archive contains unsafe path: {member.name!r}"
         raise ReleaseVerifyError(msg)
-    clean_name = member.name.lstrip("./") if member.name != "." else ""
-    if not clean_name:
+    clean_name = member.name
+    while clean_name.startswith("./"):
+        clean_name = clean_name.removeprefix("./")
+    if member.isdir():
+        clean_name = clean_name.rstrip("/")
+    if not clean_name or clean_name == ".":
         return
     target = (dest_resolved / clean_name).resolve()
     if not target.is_relative_to(dest_resolved):
@@ -790,13 +846,16 @@ def _extract_validated_tar_member(
     if member.isdir():
         target.mkdir(parents=True, exist_ok=True)
         return
+    if target.exists():
+        msg = f"OCI archive contains duplicate entry: {member.name!r}"
+        raise ReleaseVerifyError(msg)
     target.parent.mkdir(parents=True, exist_ok=True)
     extracted = archive.extractfile(member)
     if extracted is None:
         msg = f"failed to extract OCI archive member: {member.name!r}"
         raise ReleaseVerifyError(msg)
-    with extracted:
-        target.write_bytes(extracted.read())
+    with extracted, target.open("wb") as dst:
+        shutil.copyfileobj(extracted, dst)
 
 
 def _extract_oci_archive_members(tar_path: Path, dest_resolved: Path) -> None:
@@ -916,6 +975,37 @@ def _validate_summary_digests(args: argparse.Namespace) -> None:
             raise ReleaseVerifyError(msg)
 
 
+def _validate_summary_metadata(args: argparse.Namespace, *, publish: bool) -> None:
+    """Validate version, commit SHA, ref, and distribution filenames for `summary`.
+
+    Raises:
+        ReleaseVerifyError: If metadata or publish-mode version/ref invariants fail.
+    """
+    version = str(args.version)
+    if not _SEMVER_RE.fullmatch(version):
+        msg = f"invalid --version: {version!r}"
+        raise ReleaseVerifyError(msg)
+    if publish and version == "0.0.0":
+        msg = "refusing publish: placeholder version 0.0.0 cannot be released"
+        raise ReleaseVerifyError(msg)
+    commit = str(args.commit)
+    if not _COMMIT_SHA_RE.fullmatch(commit):
+        msg = f"invalid --commit: {commit!r}"
+        raise ReleaseVerifyError(msg)
+    ref = str(args.ref)
+    if publish and ref != f"refs/tags/v{version}":
+        msg = f"refusing publish: --ref {ref!r} does not match refs/tags/v{version}"
+        raise ReleaseVerifyError(msg)
+    expected_wheel = f"transect_firth-{version}-py3-none-any.whl"
+    expected_sdist = f"transect_firth-{version}.tar.gz"
+    if str(args.wheel_name) != expected_wheel:
+        msg = f"unexpected --wheel-name {args.wheel_name!r}, expected {expected_wheel!r}"
+        raise ReleaseVerifyError(msg)
+    if str(args.sdist_name) != expected_sdist:
+        msg = f"unexpected --sdist-name {args.sdist_name!r}, expected {expected_sdist!r}"
+        raise ReleaseVerifyError(msg)
+
+
 def _validate_summary_inputs(args: argparse.Namespace) -> bool:
     """Validate final artefact counts, digests, and guard verdicts before summary/publish.
 
@@ -938,6 +1028,7 @@ def _validate_summary_inputs(args: argparse.Namespace) -> bool:
         msg = f"expected {EXPECTED_PLATFORM_COUNT} image platforms, got {args.platform_count}"
         raise ReleaseVerifyError(msg)
 
+    _validate_summary_metadata(args, publish=publish)
     _validate_summary_digests(args)
     if publish and args.main_status != "on_main":
         msg = f"refusing publish: main guard status is {args.main_status!r}"

@@ -27,15 +27,15 @@ Top-level `permissions` is `{}` (deny all). Every non-publish job sets `permissi
    - a single non-empty dated section `## [<version>] - YYYY-MM-DD` in [CHANGELOG.md](../CHANGELOG.md) (fatal on publish or tag refs; warning in branch dry runs before a version is dated).
 2. **`check` (read-only):** Checks out the exact verified commit SHA and runs `just initialize` and `just check` without Actions caches.
 3. **`build-distributions` (read-only):** Builds the wheel and source distribution once with `uv build`, verifies the exact artefact count (`2`) and filenames, runs `just wheel-smoke --dist-dir` against those exact files, records their SHA-256 digests, and uploads them as workflow artifact `dist`.
-4. **`build-image` (read-only):** Downloads `dist`, verifies the wheel's SHA-256, calls `just image --dist-dir dist --platform linux/amd64,linux/arm64 --oci-layout ... --no-cache` (with `BUILDX_NO_DEFAULT_ATTESTATIONS=1`) to build a single multi-arch OCI archive from that wheel, verifies the OCI image layout covers exactly `linux/amd64` and `linux/arm64` with valid blob digests, exports each verified platform from that archive to `docker load` and runs `just image-smoke` for both `linux/amd64` and `linux/arm64` without rebuilding, and uploads `oci-image.tar`.
+4. **`build-image` (read-only):** Downloads `dist` into `${{ runner.temp }}/dist`, verifies the distribution count, filenames, and SHA-256 digests of both distributions, calls `just image --dist-dir "$DIST_DIR" --platform linux/amd64,linux/arm64 --oci-layout ... --no-cache` (with `BUILDX_NO_DEFAULT_ATTESTATIONS=1`) to build a single multi-arch OCI archive from that wheel, verifies the OCI image layout covers exactly `linux/amd64` and `linux/arm64` with valid blob digests and matching config `os`/`architecture` metadata, exports each verified platform from that archive to `docker load` and runs `just image-smoke` for both `linux/amd64` and `linux/arm64` without rebuilding, and uploads `oci-image.tar`.
 5. **`guards` (read-only):** Re-checks the combined artefact counts (`2` Python distributions + `2` container image platforms in `1` multi-arch OCI index) and digests. On a dry run, writes the attestation subjects and SHA-256 digests to the workflow run summary (`$GITHUB_STEP_SUMMARY`) and skips attestation.
-6. **`publish` (`environment: release`, write scopes only here):** Runs only when every upstream job succeeded, the event is a `push` of a `refs/tags/v*` tag, and both `verify` and `guards` output `publish=true`. It holds `packages: write`, `contents: write`, `id-token: write`, and `attestations: write`, checks out no repository code, and:
+6. **`publish` (`environment: release`, write scopes only here):** Runs only when every upstream job succeeded (`success()`), the repository is `BiscuitBin/transect-firth` (never runs on forks), the event is a `push` of a `refs/tags/v*` tag, and both `verify` and `guards` output `publish=true`. It holds `packages: write`, `contents: write`, `id-token: write`, and `attestations: write`, checks out no repository code, and:
    - re-checks via the GitHub API that `refs/tags/<tag>` still resolves to the exact commit verified before approval;
    - downloads `dist`, `oci-image`, and `release-notes` and re-verifies every SHA-256 digest and file count;
-   - probes GHCR (`ghcr.io/biscuitbin/transect-firth:<version>`) and GitHub Releases (`tags/<tag>`) and fails closed unless both return HTTP `404` (never overwrites an existing release);
+   - probes GHCR (`ghcr.io/biscuitbin/transect-firth:<version>` and `sha-<short>`) with a masked read-only bearer token and probes GitHub Releases (`tags/<tag>` plus any draft release targeting `<tag>`), failing closed unless all are absent (never overwrites an existing release or tag);
    - pushes the exact smoked multi-arch OCI layout to GHCR via digest-pinned `crane`, asserts the pushed index digest matches the verified digest, and tags `sha-<short>`;
    - attests build provenance for the container image (`actions/attest-build-provenance` with `push-to-registry: true` and `create-storage-record: false`, avoiding `artifact-metadata: write`) and both Python distributions (`subject-path: 'dist/*'`);
-   - creates the GitHub release with `gh release create --verify-tag` using the validated changelog notes and attaching the wheel and source distribution.
+   - re-checks `refs/tags/<tag>` against the verified commit immediately before `gh release create --verify-tag` (closing the TOCTOU window across image push and attestation), then creates the GitHub release using the validated changelog notes and attaching the wheel and source distribution.
 
 ### Why dry runs skip attestation
 
@@ -67,8 +67,8 @@ Complete each step once before pushing the first version tag:
    - Enable **Required reviewers** and add the maintainer. Leave **Prevent self-review** unchecked if a single maintainer approves their own tag.
    - Restrict **Deployment branches and tags** to selected branches and tags matching `v*.*.*` (tags only; do not allow arbitrary branches).
    - **Important:** Do not push a version tag before creating this environment. If a job targeting `environment: release` runs while the environment does not exist, GitHub automatically creates an unprotected `release` environment and runs `publish` without waiting for approval.
-2. **Create a tag protection ruleset for `v*`** (recommended, matching `protect-main` from ticket 10):
-   - Target tags matching `refs/tags/v*` to block force updates and deletions of published version tags, preventing a tag from being moved while a release waits for approval.
+2. **Create a tag protection ruleset for `v*`** (strongly recommended, matching `protect-main` from ticket 10):
+   - Target tags matching `refs/tags/v*` to block force updates and deletions of published version tags, preventing a tag from being moved while a release waits for approval or during `publish`.
 3. **Verify repository visibility and environment configuration (pre-flight):**
 
    ```sh
@@ -104,7 +104,10 @@ Complete each step once before pushing the first version tag:
    - Watch the `Release` workflow triggered by `v0.1.0`.
    - Confirm `verify`, `check`, `build-distributions`, `build-image`, and `guards` all finish green.
    - Review the pending deployment for the `release` environment and approve it.
-5. **Verify published artefacts and provenance:**
+5. **First release only — set GHCR package visibility to Public:**
+   - On the very first push to GHCR, GitHub creates the container package `ghcr.io/biscuitbin/transect-firth` as **Private** by default (a linked package inherits repository access permissions, not public visibility).
+   - In GitHub (`BiscuitBin -> Packages -> transect-firth -> Package settings`), confirm the package is linked to `BiscuitBin/transect-firth`, then set **Change package visibility** to **Public** so users can pull without authentication. (Changing a GHCR package to Public is one-way and only needed once.)
+6. **Verify published artefacts and provenance:**
 
    ```sh
    gh release view v0.1.0 --repo BiscuitBin/transect-firth

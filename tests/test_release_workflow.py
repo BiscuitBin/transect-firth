@@ -28,7 +28,10 @@ USES_PIN_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)(.*)$")
 SHA_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 VERSION_COMMENT_RE = re.compile(r"#\s*v\d+(?:\.\d+)*\b")
 IMAGE_REF_RE = re.compile(
-    r"^(?:image=)?[a-z0-9.-]+(?:/[a-z0-9._-]+)+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$",
+    r"^[a-z0-9.-]+(?:/[a-z0-9._-]+)+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$",
+)
+DRIVER_OPTS_IMAGE_RE = re.compile(
+    r"^image=[a-z0-9.-]+(?:/[a-z0-9._-]+)+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$",
 )
 HEX_SHA_LEN = 40
 SHA256_HEX_LEN = 64
@@ -56,6 +59,7 @@ FORBIDDEN_NON_PUBLISH_TOKEN_PATTERNS = (
 )
 REQUIRED_PUBLISH_IF_CLAUSES = (
     "success()",
+    "github.repository == 'BiscuitBin/transect-firth'",
     "needs.verify.result == 'success'",
     "needs.check.result == 'success'",
     "needs.build-distributions.result == 'success'",
@@ -488,7 +492,7 @@ def _validate_docker_setup_step(
             errors.append(f"job {job_id!r} setup-qemu-action must set cache-image: false")
     elif uses.startswith("docker/setup-buildx-action@"):
         driver_opts = with_cfg.get("driver-opts")
-        if not isinstance(driver_opts, str) or not IMAGE_REF_RE.match(driver_opts):
+        if not isinstance(driver_opts, str) or not DRIVER_OPTS_IMAGE_RE.match(driver_opts):
             errors.append(
                 f"job {job_id!r} setup-buildx-action must pin buildkit driver-opts image digest",
             )
@@ -605,22 +609,31 @@ def _validate_publish_steps(steps: list[dict[str, object]]) -> list[str]:
                 elif with_cfg.get("subject-path") == "dist/*":
                     attest_dist_ok = True
 
+    release_create_has_tag_recheck = any(
+        "gh release create" in str(step.get("run", ""))
+        and "git/ref/tags/" in str(step.get("run", ""))
+        for step in steps
+    )
+
     checks = (
         (
-            "git/ref/tags/" in all_runs,
-            "publish job must re-check tag commit via GitHub API after environment approval",
+            "git/ref/tags/" in all_runs and release_create_has_tag_recheck,
+            "publish job must re-check tag commit after approval and right before release create",
         ),
         (
             "sha256sum" in all_runs,
             "publish job must re-verify downloaded artefact SHA-256 digests",
         ),
         (
-            "ghcr.io/v2/" in all_runs,
-            "publish job must probe GHCR and refuse to overwrite an existing image tag",
+            "ghcr.io/v2/" in all_runs
+            and "::add-mask::" in all_runs
+            and "sha-${SHORT_SHA}" in all_runs
+            and ":pull&service=ghcr.io" in all_runs,
+            "publish job must probe GHCR for both version and sha-<short> with masked pull token",
         ),
         (
-            "releases/tags/" in all_runs,
-            "publish job must probe GitHub Releases and refuse to overwrite an existing release",
+            "releases/tags/" in all_runs and "repos/${GITHUB_REPOSITORY}/releases" in all_runs,
+            "publish job must probe published and draft GitHub Releases before publishing",
         ),
         (
             "push /oci" in all_runs,
@@ -722,6 +735,10 @@ def _validate_build_image_steps(raw_job: object) -> list[str]:
     )
     img_runs = "\n".join(str(step.get("run", "")) for step in img_steps)
     checks = (
+        (
+            "verify_release.py dist" in img_runs,
+            "release 'build-image' job must validate downloaded dist/ via verify_release.py dist",
+        ),
         (
             has_build,
             (
@@ -908,6 +925,31 @@ def _release_workflow_mutations(healthy: str) -> tuple[tuple[str, str], ...]:
         (
             "publish-uses-always",
             healthy.replace("      success()\n", "      always()\n", 1),
+        ),
+        (
+            "publish-drop-repo-guard",
+            healthy.replace(
+                "      && github.repository == 'BiscuitBin/transect-firth'\n",
+                "",
+            ),
+        ),
+        (
+            "crane-image-bad-prefix",
+            healthy.replace(
+                "CRANE_IMAGE: gcr.io/go-containerregistry/crane:",
+                "CRANE_IMAGE: image=gcr.io/go-containerregistry/crane:",
+            ),
+        ),
+        (
+            "publish-drop-bearer-mask",
+            healthy.replace("          printf '::add-mask::%s\\n' \"$bearer\"\n", ""),
+        ),
+        (
+            "publish-ghcr-push-probe-scope",
+            healthy.replace(
+                ":pull&service=ghcr.io",
+                ":pull,push&service=ghcr.io",
+            ),
         ),
         (
             "drop-buildx-no-default-attestations",
@@ -1752,9 +1794,49 @@ def test_release_runbook_and_decision_record_exist() -> None:
         assert required in decision_text, f"decision record missing {required!r}"
 
 
+def _extract_renovate_release_images(
+    renovate: dict[str, object],
+    release_text: str,
+) -> dict[str, str]:
+    """Match Renovate `release.yml` container image manager and verify round-trip replacement.
+
+    Returns:
+        Mapping of matched `depName` to rendered `autoReplaceStringTemplate` output.
+    """
+    matched: dict[str, str] = {}
+    managers = renovate.get("customManagers")
+    if not isinstance(managers, list):
+        return matched
+    for manager in managers:
+        if not isinstance(manager, dict):
+            continue
+        patterns = manager.get("managerFilePatterns", [])
+        if not isinstance(patterns, list) or not any("release" in str(p) for p in patterns):
+            continue
+        template = str(manager.get("autoReplaceStringTemplate", ""))
+        for raw_pat in manager.get("matchStrings", []):
+            py_pat = re.sub(r"\(\?<([A-Za-z_][A-Za-z0-9_]*)>", r"(?P<\1>", str(raw_pat))
+            for match in re.finditer(py_pat, release_text):
+                groups = match.groupdict()
+                dep_name = groups.get("depName")
+                if not dep_name:
+                    continue
+                rendered = (
+                    template.replace("{{{depName}}}", dep_name)
+                    .replace("{{{newValue}}}", groups.get("currentValue", ""))
+                    .replace("{{{newDigest}}}", groups.get("currentDigest", ""))
+                )
+                assert rendered == match.group(0), (
+                    f"Renovate autoReplaceStringTemplate did not round-trip {dep_name!r}: "
+                    f"{rendered!r} != {match.group(0)!r}"
+                )
+                matched[dep_name] = rendered
+    return matched
+
+
 def test_renovate_tracks_release_workflow_container_images() -> None:
-    """`renovate.json` tracks all digest-pinned container images in `release.yml`."""
-    renovate = json.loads(RENOVATE_CONFIG.read_text(encoding="utf-8"))
+    """`renovate.json` tracks and round-trips all digest-pinned images in `release.yml`."""
+    renovate: dict[str, object] = json.loads(RENOVATE_CONFIG.read_text(encoding="utf-8"))
     release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
 
     expected_images = {
@@ -1762,18 +1844,186 @@ def test_renovate_tracks_release_workflow_container_images() -> None:
         "docker.io/tonistiigi/binfmt",
         "docker.io/moby/buildkit",
     }
-    found_images: set[str] = set()
-    for manager in renovate.get("customManagers", []):
-        patterns = manager.get("managerFilePatterns", [])
-        if not any("release" in pat for pat in patterns):
-            continue
-        for raw_pat in manager.get("matchStrings", []):
-            py_pat = re.sub(r"\(\?<([A-Za-z_][A-Za-z0-9_]*)>", r"(?P<\1>", raw_pat)
-            for match in re.finditer(py_pat, release_text):
-                dep_name = match.groupdict().get("depName")
-                if dep_name:
-                    found_images.add(dep_name)
-    assert found_images == expected_images, (
-        f"renovate customManager matched {sorted(found_images)!r}, "
-        f"expected {sorted(expected_images)!r}"
+    found = _extract_renovate_release_images(renovate, release_text)
+    assert set(found) == expected_images, (
+        f"renovate customManager matched {sorted(found)!r}, expected {sorted(expected_images)!r}"
     )
+
+    # Negative control: dropping the release manager fails matching.
+    without_release = dict(renovate)
+    managers = renovate.get("customManagers")
+    assert isinstance(managers, list)
+    without_release["customManagers"] = [
+        mgr
+        for mgr in managers
+        if not (
+            isinstance(mgr, dict)
+            and any("release" in str(p) for p in mgr.get("managerFilePatterns", []))
+        )
+    ]
+    assert _extract_renovate_release_images(without_release, release_text) == {}
+
+
+@pytest.mark.anyio
+async def test_verify_oci_image_rejects_duplicate_tar_entries(tmp_path: Path) -> None:
+    """`verify_release.py oci-image` rejects OCI tar archives with duplicate member paths."""
+    dup_tar = tmp_path / "dup.tar"
+    with tarfile.open(dup_tar, "w") as archive:
+        for payload in (b'{"imageLayoutVersion":"1.0.0"}', b'{"imageLayoutVersion":"1.0.0"}'):
+            info = tarfile.TarInfo(name="oci-layout")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    dup_res = await _run_verify("oci-image", "--oci-tar", str(dup_tar))
+    assert dup_res.returncode != 0
+    assert "duplicate" in dup_res.stderr
+
+
+@pytest.mark.anyio
+async def test_verify_oci_image_rejects_config_arch_mismatch(tmp_path: Path) -> None:
+    """`verify_release.py oci-image` rejects config JSON whose architecture mismatches index."""
+    bad_cfg_dir = tmp_path / "bad-cfg-oci"
+    _build_oci_layout(bad_cfg_dir)
+    blobs = bad_cfg_dir / "blobs" / "sha256"
+
+    def _put_blob(obj: object) -> tuple[str, int]:
+        raw = json.dumps(obj).encode("utf-8")
+        hex_digest = hashlib.sha256(raw).hexdigest()
+        (blobs / hex_digest).write_bytes(raw)
+        return f"sha256:{hex_digest}", len(raw)
+
+    index = json.loads((bad_cfg_dir / "index.json").read_text(encoding="utf-8"))
+    outer = json.loads(
+        (blobs / index["manifests"][0]["digest"].removeprefix("sha256:")).read_text(
+            encoding="utf-8",
+        ),
+    )
+    amd64_entry = next(m for m in outer["manifests"] if m["platform"]["architecture"] == "amd64")
+    manifest_obj = json.loads(
+        (blobs / amd64_entry["digest"].removeprefix("sha256:")).read_text(encoding="utf-8"),
+    )
+    manifest_obj["config"]["digest"], manifest_obj["config"]["size"] = _put_blob(
+        {"architecture": "arm64", "os": "linux"},
+    )
+    amd64_entry["digest"], amd64_entry["size"] = _put_blob(manifest_obj)
+    index["manifests"][0]["digest"], index["manifests"][0]["size"] = _put_blob(outer)
+    (bad_cfg_dir / "index.json").write_text(json.dumps(index), encoding="utf-8")
+
+    cfg_res = await _run_verify("oci-image", "--oci-dir", str(bad_cfg_dir))
+    assert cfg_res.returncode != 0
+    assert "config JSON declares" in cfg_res.stderr
+
+
+@pytest.mark.anyio
+async def test_verify_changelog_preserves_fenced_code_and_non_version_links(
+    tmp_path: Path,
+) -> None:
+    """Changelog extraction ignores headings inside fenced code blocks and keeps ref links."""
+    changelog = (
+        "# Changelog\n\n"
+        "## [0.1.0] - 2026-12-10\n\n"
+        "### Added\n\n"
+        "- See [release docs] for details.\n\n"
+        "```markdown\n"
+        "## [0.1.0] - not a real heading\n"
+        "```\n\n"
+        "[release docs]: https://example.invalid/docs\n\n"
+        "[0.1.0]: https://github.com/BiscuitBin/transect-firth/releases/tag/v0.1.0\n"
+    )
+    repo, head_sha = await _make_release_repo(
+        tmp_path,
+        version="0.1.0",
+        changelog=changelog,
+        create_tag="v0.1.0",
+    )
+    notes_file = tmp_path / "notes.md"
+    res = await _run_verify(
+        "verify",
+        "--repo-root",
+        str(repo),
+        "--event-name=push",
+        "--ref-type=tag",
+        "--ref=refs/tags/v0.1.0",
+        "--ref-name=v0.1.0",
+        f"--commit={head_sha}",
+        "--main-ref=origin/main",
+        f"--write-notes={notes_file}",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    notes_text = notes_file.read_text(encoding="utf-8")
+    assert "[release docs]: https://example.invalid/docs" in notes_text
+    assert "## [0.1.0] - not a real heading" in notes_text
+    assert "releases/tag/v0.1.0" not in notes_text
+
+
+@pytest.mark.anyio
+async def test_verify_summary_rejects_invalid_metadata_and_publish_ref_mismatch(
+    tmp_path: Path,
+) -> None:
+    """`verify_release.py summary` validates version, commit SHA, publish ref, and dist names."""
+    digest = "sha256:" + "a" * SHA256_HEX_LEN
+    file_hex = "b" * SHA256_HEX_LEN
+    valid_sha = "c" * HEX_SHA_LEN
+
+    base = [
+        "summary",
+        "--version",
+        "0.1.0",
+        "--commit",
+        valid_sha,
+        "--ref",
+        "refs/tags/v0.1.0",
+        "--publish",
+        "true",
+        "--main-status",
+        "on_main",
+        "--changelog-status",
+        "present",
+        "--dist-count",
+        "2",
+        "--platform-count",
+        "2",
+        "--wheel-name",
+        "transect_firth-0.1.0-py3-none-any.whl",
+        "--wheel-sha256",
+        file_hex,
+        "--sdist-name",
+        "transect_firth-0.1.0.tar.gz",
+        "--sdist-sha256",
+        file_hex,
+        "--image-digest",
+        digest,
+        "--amd64-digest",
+        digest,
+        "--arm64-digest",
+        digest,
+    ]
+    ok = await _run_verify(*base, "--step-summary", str(tmp_path / "ok.md"))
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    # Placeholder 0.0.0 refused when publish=true
+    bad_zero = list(base)
+    bad_zero[bad_zero.index("0.1.0")] = "0.0.0"
+    res_zero = await _run_verify(*bad_zero)
+    assert res_zero.returncode != 0
+    assert "0.0.0" in res_zero.stderr
+
+    # Non-tag ref refused when publish=true
+    bad_ref = list(base)
+    bad_ref[bad_ref.index("refs/tags/v0.1.0")] = "refs/heads/main"
+    res_ref = await _run_verify(*bad_ref)
+    assert res_ref.returncode != 0
+    assert "--ref" in res_ref.stderr
+
+    # Bad commit SHA refused
+    bad_commit = list(base)
+    bad_commit[bad_commit.index(valid_sha)] = "not-a-sha"
+    res_commit = await _run_verify(*bad_commit)
+    assert res_commit.returncode != 0
+    assert "--commit" in res_commit.stderr
+
+    # Mismatched wheel name refused
+    bad_wheel = list(base)
+    bad_wheel[bad_wheel.index("transect_firth-0.1.0-py3-none-any.whl")] = "other-0.1.0.whl"
+    res_wheel = await _run_verify(*bad_wheel)
+    assert res_wheel.returncode != 0
+    assert "--wheel-name" in res_wheel.stderr
