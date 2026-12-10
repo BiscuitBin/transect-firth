@@ -1,0 +1,41 @@
+source_roots = ["src"]
+exclude = ["**/__pycache__", "build/", "dist/", "tests/", "scripts/"]
+# Fail on declared dependencies that are no longer used.
+exact = true
+forbid_circular_dependencies = true
+# Every cross-layer dependency is declared, even when the layer order would allow it.
+layers_explicit_depends_on = true
+# Type-only imports respect the boundaries too.
+ignore_type_checking_imports = false
+# Every file under src belongs to a declared module.
+root_module = "forbid"
+# Highest first: a layer may depend on the layers below it, never above.
+layers = ["entrypoint", "core"]
+
+# `python -m transect_firth`: only hands over to the entry module.
+[[modules]]
+path = "transect_firth.__main__"
+layer = "entrypoint"
+depends_on = ["transect_firth.cli"]
+
+[[modules]]
+path = "transect_firth.cli"
+layer = "entrypoint"
+depends_on = ["transect_firth"]
+
+[[modules]]
+path = "transect_firth"
+layer = "core"
+depends_on = []
+
+# The entry point uses the core only through what it exposes.
+[[interfaces]]
+from = ["transect_firth"]
+expose = ["__version__"]
+
+[rules]
+unused_ignore_directives = "error"
+require_ignore_directive_reasons = "error"
+# Off during bootstrap: the package has no runtime dependencies yet. The ticket that adds the
+# first one turns this to "error".
+unused_external_dependencies = "off"

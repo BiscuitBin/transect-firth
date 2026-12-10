@@ -404,6 +404,7 @@ def _prepare_hook_test_repo(repo: Path) -> Path:
         "pyproject.toml",
         "pytest.ini",
         "ruff.toml",
+        "tach.toml",
         "taplo.toml",
         "uv.lock",
     ):
