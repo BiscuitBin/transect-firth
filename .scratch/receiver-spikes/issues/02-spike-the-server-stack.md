@@ -1,6 +1,6 @@
 # 02: Spike: the server stack
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** 01 (Spike: an embeddable or host-managed S3-compatible store for uploads), bootstrap 02 (Banned imports, structured concurrency, no-monkeypatch gate, positive controls), bootstrap 03 (Agent and contributor guide, terminology, decision records)
 
@@ -35,25 +35,25 @@ An option that changes what transect's client sends is a transect-side decision 
 
 ## Criteria
 
-- [ ] Structured concurrency under the bans: the app's lifespan and background work run in anyio task groups the app owns, with nothing detached, and this repo's code imports no banned module
-- [ ] The app runs, and its tests run, on both the asyncio and the trio backend
-- [ ] Streaming a 25 MiB body to disk (or to spike 01's store) with back-pressure, never holding it whole in memory, and answering within the 30-second attempt
-- [ ] The answers ticket 40 requires, each from the right place: 200, 422, 415 and 500
-- [ ] An oversize body. A 413 is an ordinary failure to the client, so it would retry that file for ever and never delete it; a 422 deletes it and counts its rows as lost. The spike sets out both and puts the choice to the maintainer as a contract question for transect, rather than choosing
-- [ ] Graceful shutdown: a push in progress either finishes and confirms, or gets no 200
-- [ ] Where opening a pushed DuckDB file happens (duckdb 2.0.1 checked 2026-12-08), and through which anyio API: `to_thread`, `to_process` or a supervised process
-- [ ] The size of each stack's dependency closure, and whether any brings httpx, respx or a mock library into the lockfile (bootstrap 02's deny list)
-- [ ] In-process testing through httpx2's ASGI transport, with no real socket
-- [ ] The command-line framework, argparse or Typer
+- [x] Structured concurrency under the bans: the app's lifespan and background work run in anyio task groups the app owns, with nothing detached, and this repo's code imports no banned module
+- [x] The app runs, and its tests run, on both the asyncio and the trio backend
+- [x] Streaming a 25 MiB body to disk (or to spike 01's store) with back-pressure, never holding it whole in memory, and answering within the 30-second attempt
+- [x] The answers ticket 40 requires, each from the right place: 200, 422, 415 and 500
+- [x] An oversize body. A 413 is an ordinary failure to the client, so it would retry that file for ever and never delete it; a 422 deletes it and counts its rows as lost. The spike sets out both and puts the choice to the maintainer as a contract question for transect, rather than choosing
+- [x] Graceful shutdown: a push in progress either finishes and confirms, or gets no 200
+- [x] Where opening a pushed DuckDB file happens (duckdb 2.0.1 checked 2026-12-08), and through which anyio API: `to_thread`, `to_process` or a supervised process
+- [x] The size of each stack's dependency closure, and whether any brings httpx, respx or a mock library into the lockfile (bootstrap 02's deny list)
+- [x] In-process testing through httpx2's ASGI transport, with no real socket
+- [x] The command-line framework, argparse or Typer
 
 ## Deliverables
 
-- [ ] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
-- [ ] The prototype is one route that streams a body to disk and answers as ticket 40 says, served by the recommended server on both backends, and tested in process through httpx2's ASGI transport
-- [ ] The Proposed decision record names the recommendation and the questions only the maintainer can answer
-- [ ] The research file lists the follow-up tickets, without writing them: at least the skeleton on the chosen stack, the httpx2 test harness, and turning on tach's unused-external-dependencies rule with the first runtime dependency
+- [x] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
+- [x] The prototype is one route that streams a body to disk and answers as ticket 40 says, served by the recommended server on both backends, and tested in process through httpx2's ASGI transport
+- [x] The Proposed decision record names the recommendation and the questions only the maintainer can answer
+- [x] The research file lists the follow-up tickets, without writing them: at least the skeleton on the chosen stack, the httpx2 test harness, and turning on tach's unused-external-dependencies rule with the first runtime dependency
 
 ## Before hand-back
 
-- [ ] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
-- [ ] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer
+- [x] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
+- [x] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer *(Hydrogen `gemini-4-hydrogen-xhigh` swarm review + orchestrator Codex adversarial review of `8e77b4d`, both read-only with verified unchanged hashes; all 8 Hydrogen and 10 Codex findings pasted verbatim and resolved with verdicts in PR #17)*
