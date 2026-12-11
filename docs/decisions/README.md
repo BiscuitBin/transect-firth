@@ -48,7 +48,7 @@ Add each new record to the index below.
 | [0012](0012-container-image.md) | Accepted | Container image (`wolfi-base`, Python 3.15, non-root user, wheel-based multi-stage build) |
 | [0013](0013-release-targets.md) | Accepted | Release targets (GHCR for the image, GitHub release for distributions, no PyPI) |
 | [0014](0014-s3-compatible-store-for-uploads.md) | Proposed | Object store for uploads (direct-to-disk MVP behind a store boundary; no embedded S3 child) |
-| [0015](0015-server-stack-and-cli.md) | Proposed | HTTP server stack and command-line framework (`Starlette`, `Anycorn`, stdlib `argparse`, `anyio.run_process`, `httpx2.ASGITransport`) |
+| [0015](0015-server-stack-and-cli.md) | Proposed | HTTP server stack and command-line framework (`Starlette`, `Anycorn`, stdlib `argparse`, ephemeral `anyio.open_process`, `httpx2.ASGITransport`) |
 
 ### Planned records (owned by other tickets)
 
