@@ -1,6 +1,6 @@
 # 03: Spike: evaluate Pact for the push contract
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** 01 (Spike: an embeddable or host-managed S3-compatible store for uploads), bootstrap 03 (Agent and contributor guide, terminology, decision records)
 
@@ -24,20 +24,20 @@ Checked 2026-12-08, re-verify at pickup: pact-python 4.2.0 is current, and its o
 
 ## Questions
 
-- [ ] Does Pact V4 handle a binary `application/vnd.transect.duckdb` request body, and what can a contract say about it: exact bytes, content type only, or a matcher? Can it check what is inside the DuckDB file, or only the transport?
-- [ ] How does provider verification work with pact-python 4.x against this receiver: a real listening server or in process, provider states (for example "file 3 of run X is already stored", for a repeat), and running under anyio on both backends without the banned modules in this repo's code?
-- [ ] How would pact files reach the provider: committed files or a Pact Broker (hosted or self-run), and what each costs to run
-- [ ] What would transect have to add: Pact consumer tests in its Rust core and in `transectpy`, their dependencies, and their CI. That is transect's decision, for the maintainer
-- [ ] Alternatives, at least shared golden fixtures: sample DuckDB files and the expected answers, published by transect at a recorded commit, with this receiver's tests replaying them. Compare effort, drift caught and dependencies
+- [x] Does Pact V4 handle a binary `application/vnd.transect.duckdb` request body, and what can a contract say about it: exact bytes, content type only, or a matcher? Can it check what is inside the DuckDB file, or only the transport?
+- [x] How does provider verification work with pact-python 4.x against this receiver: a real listening server or in process, provider states (for example "file 3 of run X is already stored", for a repeat), and running under anyio on both backends without the banned modules in this repo's code?
+- [x] How would pact files reach the provider: committed files or a Pact Broker (hosted or self-run), and what each costs to run
+- [x] What would transect have to add: Pact consumer tests in its Rust core and in `transectpy`, their dependencies, and their CI. That is transect's decision, for the maintainer
+- [x] Alternatives, at least shared golden fixtures: sample DuckDB files and the expected answers, published by transect at a recorded commit, with this receiver's tests replaying them. Compare effort, drift caught and dependencies
 
 ## Deliverables
 
-- [ ] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
-- [ ] The research file answers each question and compares Pact with the alternatives
-- [ ] The Proposed decision record recommends adopting Pact or not, and lists the transect-side work either way
-- [ ] The research file lists the follow-up tickets the recommendation implies, in this repo and in transect, without writing them
+- [x] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
+- [x] The research file answers each question and compares Pact with the alternatives
+- [x] The Proposed decision record recommends adopting Pact or not, and lists the transect-side work either way
+- [x] The research file lists the follow-up tickets the recommendation implies, in this repo and in transect, without writing them
 
 ## Before hand-back
 
-- [ ] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
-- [ ] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer
+- [x] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
+- [x] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer
