@@ -1,6 +1,6 @@
 # 02: Spike: the server stack
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 **Blocked by:** 01 (Spike: an embeddable or host-managed S3-compatible store for uploads), bootstrap 02 (Banned imports, structured concurrency, no-monkeypatch gate, positive controls), bootstrap 03 (Agent and contributor guide, terminology, decision records)
 

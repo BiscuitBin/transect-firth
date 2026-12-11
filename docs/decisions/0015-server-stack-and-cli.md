@@ -1,0 +1,62 @@
+# 0015: HTTP server stack and command-line framework
+
+## Status
+
+Proposed
+
+## Context
+
+`transect-firth` is a first collector (the MVP collector) for Transect; its HTTP ingest role is the receiver ([terminology](../terminology.md)). Under [Transect ticket 40's fixed push contract](https://github.com/BiscuitBin/transect/blob/7937dd912b361bfd509d9b732d189fcbc9136566/.scratch/client-spec/issues/40-decide-the-hand-over-and-the-test-receiver.md) (`BiscuitBin/transect` at `7937dd9`, read `2026-12-11`), Transect's client pushes one closed DuckDB database file per `POST <endpoint>/v1/runs/<run id>/files/<file number>` (`25 MiB` default close size, `30 s` default attempt budget, `2 s` default `final_push` window, plain HTTP, no redirects, client reads at most `64 KiB` of response body):
+
+- `200 {"confirmed": true, "run_id": "<run id>", "file": <number>}` confirms only after the whole file is safely stored (or on recognizing a repeat by `(run_id, file_number)` without storing or comparing bytes).
+- `422 {"refused": true, "run_id": "<run id>", "file": <number>, "reason": "<text>"}` is the **only** refusal (client deletes the file and counts its rows lost).
+- `415` covers unknown `Content-Type` format versions (ordinary retryable failure); `500` (never a refusal) covers unreadable storage formats, mismatched internal `transect.file.(run_id, file_number)`, or validation/storage failures. Every other status (including `413`) is an ordinary failure retried forever.
+
+Building on [Decision 0014](0014-s3-compatible-store-for-uploads.md) (Proposed: direct-to-disk MVP behind `FileStore` `Protocol`, no embedded S3 child) and our accepted repo constraints — Python `>=3.14` / `3.15` ([0002](0002-python-floor.md)), `httpx2` over `httpx` ([0005](0005-httpx2-over-httpx.md)), `anyio`-only structured concurrency with dual `asyncio` + `trio` tests ([0006](0006-structured-concurrency.md)), no mocks and deny-listed packages in `uv.lock` ([0007](0007-test-doubles-and-monkeypatching.md)), `tach` module boundaries ([0011](0011-module-boundaries-with-tach.md)), and the `~26 MiB` Wolfi Python 3.15 non-root container image ([0012](0012-container-image.md)) — [Spike 02 research](../../.scratch/receiver-spikes/research/02-the-server-stack.md) evaluated:
+
+- **Frameworks:** `Starlette 1.10.0`, `Litestar 2.25.0`, `FastAPI 0.167.0`, and raw ASGI;
+- **Servers:** `Anycorn 0.20.1`, `Hypercorn 0.18.0`, `Uvicorn 0.56.0`, `Granian 2.8.10` (plus `Daphne` and `Palfrey`);
+- **Command-line frameworks:** stdlib `argparse` vs `Typer 0.29.3` (constrained by dev-only `alliumpy==3.6.1.post1`'s `typer>=0.29.2,<0.30`);
+- **DuckDB (`2.0.1`) execution APIs:** `anyio.to_thread`, `anyio.to_process`, `anyio.run_process`, and supervised `anyio.open_process`;
+- **In-process ASGI testing:** `httpx2 2.18.1` `ASGITransport` with `asgi-lifespan 2.1.0` vs an `anyio`-native helper.
+
+## Decision
+
+Adopt the following receiver stack (subject to maintainer approval of this Proposed record and the open questions below):
+
+- **HTTP framework: `Starlette` (`>=1.10.0`, base package only — never `starlette[full]`):**
+  - Adds only `+1` pure-Python wheel (`+0.077 MiB` compressed / `+0.73 MiB` unpacked `.pyc`) over `anyio`, has zero runtime `asyncio` calls on Python 3.14+, passes upstream CI on both `asyncio` and `trio` (Python 3.14 and 3.15), emits no automatic `422`, and maps ASGI lifespan directly to an app-owned `anyio.create_task_group()` with zero detached tasks.
+  - Required configuration guardrails: keep `max_body_size=None` and enforce the configurable push-size cap inside the route (avoiding Starlette's hardcoded `413` middleware that overrides early `415`/repeat `200` answers); set `app.router.redirect_slashes = False`; bind `{run_id:str}` and `{file_number:str}` with explicit lowercase-UUID and `[1-9][0-9]*` regex checks; use pure ASGI middleware only (never `BaseHTTPMiddleware`); and catch expected storage/validation errors in the route to return `500` cleanly.
+  - Rules out `Litestar 2.25.0` (hard-disqualified by unconditional `httpx>=0.22` runtime dependency failing `just lock-check`, plus `10 MB` default body cap) and `FastAPI 0.167.0` (`+2.934 MiB` wheels including Rust `pydantic-core` and `opentelemetry-api`, auto-emitted `422 {"detail": ...}`, OTel `threading.RLock`/`atexit` hooks, and no value for raw binary `.duckdb` streaming). Raw ASGI remains the zero-dependency runner-up.
+- **ASGI server: `Anycorn` (`>=0.20.1`) — with `Hypercorn` (`>=0.18.0`) as dual-backend fallback:**
+  - `Uvicorn 0.56.0` and `Granian 2.8.10` are verified `asyncio`-only in upstream source. Among the only two dual-backend (`asyncio` + `trio`) ASGI servers in December 2026, `Hypercorn 0.18.0` has had zero commits in 2026 and fails graceful shutdown on Python 3.12+/3.15 `asyncio` ([`hypercorn#308`](https://github.com/pgjones/hypercorn/issues/308): `server.wait_closed()` blocks before `graceful_timeout`, hanging on stalled pushes and skipping `lifespan.shutdown`).
+  - `Anycorn 0.20.1` (`MIT`, actively maintained in 2026) runs natively on `anyio` through a single `anycorn.serve(app, config, shutdown_trigger=..., task_status=...)` API with zero backend branching, fixes `#308` (clean `graceful_timeout` + ordered `lifespan.shutdown` on both `asyncio` and `trio`), fixes Starlette Trio disconnect handling (`#210`), and fixes `scope["state"]` connection leakage (`#37`), at the cost of a small upstream community (`22` stars) and an unconditional `rich-click` dependency (`+1.813 MiB` pure-Python wheels / `+13.87 MiB` unpacked `.pyc` vs Hypercorn).
+  - Register `anyio.open_signal_receiver(signal.SIGTERM, signal.SIGINT)` in `transect_firth.cli` (required for PID 1 in `wolfi-base` and Trio) driving `shutdown_trigger=shutdown_event.wait` with `graceful_timeout` (`20–25 s` inside Kubernetes' `30 s` termination grace period).
+  - Declare `anyio[trio]>=4.16.0` (not bare `trio`) in `[project].dependencies` if runtime Trio execution is shipped in the container, so `tach check-external` (`unused_external_dependencies = "error"`) passes while `src/` never imports banned `trio`.
+- **HTTP/1.1 early-response framing (RFC 9112 §9.6):** On early `415` or repeat `200`, the ASGI route drains unread request pieces via `request.stream()` up to a bounded byte cap and time cap (discarding bytes with zero disk writes) before replying, preventing TCP `RST` across Anycorn/Hypercorn (`#397`) and preserving HTTP/1.1 keep-alive. Only streams exceeding the drain/time cap (e.g., oversize or hostile bodies) stop reading and reply with `Connection: close`.
+- **Command-line framework: Keep stdlib `argparse`:** Rule out `Typer` (`typer>=0.29.2,<0.30`), whose `0.29.x` releases pull mandatory `pydantic` + `pydantic-core` + `rich` + `pygments` (`12` dists, `4.433 MiB` wheels, `23.23 MiB` unpacked `.pyc`, `5.5x` slower `serve` startup), couple the runtime CLI to dev-only `alliumpy`, and degrade Ruff/no-monkeypatch ergonomics.
+- **Isolated DuckDB (`2.0.1`) validation API: `anyio.run_process`** bounded by `anyio.CapacityLimiter` and `anyio.fail_after`, behind a `DuckDBValidator` `Protocol`. Rules out `anyio.to_thread` (unsafe crash/OOM/cancel isolation per [DuckDB's security model](https://duckdb.org/security)) and `anyio.to_process` (300 s dirty-worker reuse, discarded `stderr`, `__main__` re-execution, and FD 1 stdout protocol corruption on C++ writes).
+- **In-process test harness:** `httpx2` (`>=2.18.1`) `ASGITransport` plus a ~40-line `anyio`-native ASGI Lifespan 2.0 helper in `tests/` (zero real sockets, both `asyncio` and `trio`; rules out unmaintained `asgi-lifespan 2.1.0` and all framework `TestClient`s).
+
+## Maintainer questions
+
+Only the maintainer can settle these questions before accepting this record:
+
+1. **Oversize body response (`413` vs `422`, potential Transect-side contract question):** When a pushed database file exceeds the receiver's configured maximum size (e.g., `4 GiB` default, `<= 5 GB` per [Decision 0014](0014-s3-compatible-store-for-uploads.md)):
+   - Should the receiver answer **`413 Payload Too Large`** (an ordinary retryable failure under ticket 40 `L493` — never deletes data on a misconfigured cap, matching ticket 40's rationale, at the cost of stalling that run's push queue until the cap is raised or client disk limits evict the file), **or**
+   - **`422 Unprocessable Content`** with `{"refused": true, "run_id": "<run id>", "file": <number>, "reason": "..."}` (permanent refusal under ticket 40 `L490–L494` — immediately deletes the file and counts its rows as lost so subsequent files proceed, at the risk of permanent data loss if a receiver cap is misconfigured)?
+2. **Production ASGI server choice and dual-backend runtime scope:** Spike 02 criterion 2 currently requires both the running app and its tests to support `asyncio` and `trio`. Among the three server paths verified in research:
+   - **(a) Approve `Anycorn` (`>=0.20.1`)** — sole actively maintained dual-backend (`asyncio` + `trio`) ASGI server with working Python 3.15 graceful shutdown, accepting its small upstream community (`22` stars) and `+1.813 MiB` (`+13.87 MiB` unpacked) `rich-click` overhead;
+   - **(b) Prefer `Hypercorn` (`>=0.18.0`)** — larger adoption (`1,624` stars) and `-1.813 MiB` smaller closure, accepting zero 2026 upstream activity and its broken Python 3.12+/3.15 `asyncio` graceful shutdown (`#308`, requiring running `trio` in production or carrying workarounds/patches); or
+   - **(c) Relax Spike 02 criterion 2 for the production server only** — keep all async tests dual-backend (`asyncio` + `trio` via `httpx2.ASGITransport`, preserving [Decision 0006](0006-structured-concurrency.md)), while running an `asyncio`-only production server: **`Uvicorn` (`>=0.56.0`)** (`0.241 MiB` pure Python, `11.3k` stars, cleanest built-in HTTP/1.1 early-response drain) or **`Granian` (`>=2.8.10`)** (`5.120 MiB` Rust/Hyper `cp315` wheel, `5.8k` stars)?
+3. **Runtime `trio` dependency in the shipped container image:** If a dual-backend server (`Anycorn` or `Hypercorn`) is approved, should the shipped Wolfi container include `trio` via `anyio[trio]` / `hypercorn[trio]` (`+0.593–0.602 MiB` wheels / `+5.24–5.27 MiB` unpacked) so `--backend trio` works inside the image, or keep `trio` dev/test-only (container defaults to `asyncio`, optional `[project.optional-dependencies] trio` extra)?
+4. **Framework preference (`Starlette` vs Raw ASGI):** Confirm adopting base **`Starlette` (`>=1.10.0`)** (`+1` wheel / `+78.7 KiB`) rather than hand-written **Raw ASGI** (~100–150 LOC of routing/header/lifespan/error plumbing).
+5. **CLI framework confirmation:** Confirm keeping stdlib **`argparse`** rather than adopting `Typer` (`typer>=0.29.2,<0.30`).
+6. **Interaction with [Decision 0014](0014-s3-compatible-store-for-uploads.md) (Spike 01):** Confirm whether Spike 01's direct-to-disk MVP stands. If overridden to an embedded child S3 store or external S3 store, the server/framework/CLI choices still hold, but lifespan supervision, runtime `httpx2` + SigV4 dependencies, and (for Shape 1A/Shape 2) hot-path DuckDB validation change as detailed in [Spike 02 research §7](../../.scratch/receiver-spikes/research/02-the-server-stack.md).
+
+## Consequences
+
+- **Minimal, permissive, pure-Python HTTP stack:** `Starlette + Anycorn + anyio[trio] + duckdb` resolves `22` Linux Python 3.15 distributions (`26.699 MiB` `x86_64` / `24.091 MiB` `aarch64` wheels; only `2.910 MiB` excluding `duckdb`), `100%` prebuilt binary wheels on Linux `x86_64`/`aarch64` (Wolfi glibc) and macOS `arm64`, zero denied packages in `uv.lock`, and 100% OSI-permissive licences.
+- **No product code or dependency changes in this spike:** Follow-up tickets implement the receiver skeleton, the `httpx2.ASGITransport` + `anyio` lifespan test harness, enabling `tach`'s `unused_external_dependencies = "error"` rule alongside updating `tests/test_api.py` and `scripts/wheel_smoke.py` for the first runtime dependencies, and live TCP wire/shutdown integration tests.
+- **Revisit triggers:** Revisit `Anycorn` if upstream maintenance stalls or if `Hypercorn` merges `#308`/`#397` and resumes releases, or if the maintainer relaxes production-server `trio` support to adopt `Uvicorn`/`Granian`. Revisit `anyio.run_process` behind `DuckDBValidator` `Protocol` if per-push subprocess spawn latency ever bottlenecks sustained throughput.
+- **Prototype status (Milestone 1):** End-to-end `25 MiB` DuckDB HTTP `POST` benchmarks on both `asyncio` and `trio` remain **Unverified** until Milestone 2 completes the `ai_tmp/` prototype.
