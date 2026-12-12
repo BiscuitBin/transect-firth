@@ -1,6 +1,6 @@
 # 05: Spike: compare storage options over the receiver's lifetime
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 **Blocked by:** 01 (Spike: an embeddable or host-managed S3-compatible store for uploads), 02 (Spike: the server stack)
 
