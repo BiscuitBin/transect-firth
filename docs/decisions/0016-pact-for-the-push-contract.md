@@ -2,7 +2,28 @@
 
 ## Status
 
-Proposed
+Proposed. Amended on 2026-12-11; whether to adopt Pact is still open, and [receiver spike 04](../../.scratch/receiver-spikes/issues/04-spike-decide-between-pact-and-golden-fixtures.md) explores it further.
+
+## Amendment (2026-12-11)
+
+The maintainer answered some of this record's questions on 2026-12-11 and moved the contract baseline. Where the sections below differ, this amendment wins.
+
+**Contract baseline.** The maintainer set the baseline to Transect `main` at `0902c4d7`, which merged tickets 43 and 45. Under [ticket 45's request](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L306-L323) (read 2026-12-11):
+
+- A push is `PUT`. A first store answers `201` and a repeat `200`.
+- A repeat whose SHA-256 differs from the stored file's is refused with `422`.
+- `500` also covers broken producer data (ticket 43) and broken layout rules (ticket 45).
+
+The fixtures and interactions below were designed against `7937dd9`. They need new cases for these, each with an explicit provider state: a repeat with different bytes while the receiver still holds the stored file's hash expects the refusal body, but a whole repeat after the receiver has forgotten that hash expects `200` even if the bytes differ ([L311-L314](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L311-L314)). A push of a file still being stored, and a short body, expect ordinary failures. The research's sensitivity to tickets 43 to 45 is now the main case, not a later one.
+
+**Server stack.** [Decision 0015](0015-server-stack-and-cli.md) is Accepted with FastAPI on Anycorn, so provider verification would run against that stack rather than against all the candidates this record covers.
+
+**Maintainer answers.**
+
+1. Pact or golden fixtures: to be decided. The maintainer asked for a dedicated spike to explore further (receiver spike 04).
+2. Transect-side work: yes. Plan a golden-fixture export recipe in Transect and a way to try a candidate writer against this receiver before rollout, as Transect-side follow-up work. Nothing is added to Transect now.
+3. Contract baseline: Transect `main` at `0902c4d7` (tickets 43 and 45), as above.
+4. Storage: still open in [decision 0014](0014-s3-compatible-store-for-uploads.md) and receiver spike 05. That includes presigned URLs and client uploads straight to S3, which would change the contract under test.
 
 ## Context
 

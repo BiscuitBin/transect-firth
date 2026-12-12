@@ -8,7 +8,7 @@ Early development. No receiver features exist yet: nothing accepts, stores, conf
 
 ## Push contract
 
-The wire and file contract is defined in Transect's ticket 40 hand-back ([`BiscuitBin/transect` at `7937dd9`](https://github.com/BiscuitBin/transect/blob/7937dd912b361bfd509d9b732d189fcbc9136566/.scratch/client-spec/issues/40-decide-the-hand-over-and-the-test-receiver.md)). Changes to that contract are Transect-side decisions owned by the maintainer.
+The wire and file contract is defined in Transect's ticket 40 hand-back as ticket 45 changed it ([`BiscuitBin/transect` at `0902c4d7`](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L306-L323)). Changes to that contract are Transect-side decisions owned by the maintainer.
 
 ## Run from source
 

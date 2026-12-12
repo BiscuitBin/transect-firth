@@ -1,5 +1,7 @@
 # Spike 03 Research: Evaluate Pact for the Push Contract
 
+> **Addendum (2026-12-11).** Spike 03 was written against Transect ticket 40 at `7937dd9`. On 2026-12-11 the maintainer moved the contract baseline to Transect `main` at `0902c4d7` (tickets 43 and 45), where a push is `PUT`, a first store answers `201` and a repeat `200`, a repeat whose SHA-256 differs is refused with `422`, and `500` also covers broken producer data and layout rules. The fixtures and interactions below were designed against `7937dd9` and need cases for these. The receiver's stack is now FastAPI on Anycorn (decision 0015, Accepted). The maintainer left Pact versus golden fixtures open and asked for [receiver spike 04](../issues/04-spike-decide-between-pact-and-golden-fixtures.md). [Decision 0016](../../../docs/decisions/0016-pact-for-the-push-contract.md) records the maintainer's answers. The text below is unchanged from the spike's hand-back.
+
 - **Date (UTC):** `2026-12-11`
 - **Ticket:** [03: Spike: evaluate Pact for the push contract](../issues/03-spike-evaluate-pact-for-the-push-contract.md)
 - **Proposed decision record:** [Decision 0016](../../../docs/decisions/0016-pact-for-the-push-contract.md)

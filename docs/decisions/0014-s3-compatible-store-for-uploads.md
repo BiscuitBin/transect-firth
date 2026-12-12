@@ -2,7 +2,31 @@
 
 ## Status
 
-Proposed
+Proposed. Amended on 2026-12-11; the storage direction is still open, and [receiver spike 05](../../.scratch/receiver-spikes/issues/05-spike-compare-storage-options-over-the-receivers-lifetime.md) explores it further.
+
+## Amendment (2026-12-11)
+
+The maintainer answered some of this record's questions on 2026-12-11 and moved the contract baseline. Where the sections below differ, this amendment wins.
+
+**Contract baseline.** The maintainer set the baseline to Transect `main` at `0902c4d7`, which merged tickets 43 and 45 after this record was written against ticket 40 at `7937dd9`. Under [ticket 45's request](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L306-L323) (read 2026-12-11):
+
+- A push is `PUT`, not `POST`. A first store answers `201` and a repeat `200`, both with the confirmation body.
+- A repeat is no longer confirmed without comparing bytes. The receiver keeps the SHA-256 of each body as received, beside its record that the file was stored. It hashes a repeat's body, answers `200` if the hashes match, and refuses with `422` if they differ. It may forget old hashes, but it never forgets that a file was stored; a repeat whose hash it no longer holds gets `200` without comparing.
+- `500` now also covers broken producer data (ticket 43) and broken layout rules (ticket 45). These checks apply only to a file not yet stored.
+
+**What this changes below.**
+
+- The repeat path must drain and hash the body, then compare the hash. Checking that the final path exists is not enough. A push of a file still being stored, and a body that ends short of `Content-Length`, are ordinary failures, never a repeat or a refusal ([L315-L316](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L315-L316)); the per-file lock must not turn a push that waited on an unfinished store into a repeat compared against a partial body.
+- Every storage option needs a ledger of stored files (run id, file number, SHA-256) that outlives the files themselves. Once a stored file is cleared out, neither a file-exists check nor S3's `If-None-Match: *` can catch a late repeat; it would get `201` and be processed twice. This record's "one store module" understated that, along with clearing out processed files, capacity, crash recovery and backups over the receiver's lifetime. Receiver spike 05 takes those up for each option.
+
+**Maintainer answers.**
+
+1. Storage direction: open. The maintainer asked to explore further, including a sidecar store in the receiver's pod, RustFS's lifecycle features, and external S3, before choosing (receiver spike 05).
+2. Producer trust: producers are trusted and on a private network. The bounded DuckDB check in a child process is defence in depth; the MVP adds no further sandboxing.
+3. Validation timing with an S3 store: open, with question 1.
+4. Presigned URLs and client uploads straight to S3: not ruled out yet. The maintainer asked to explore them further with question 1 (receiver spike 05).
+5. Oversize push: `413`, an ordinary failure, as settled in [decision 0015](0015-server-stack-and-cli.md). The maintainer asked Transect to consider the head-of-line blocking this causes ([BiscuitBin/transect#65](https://github.com/BiscuitBin/transect/issues/65)). The cap's value and the omission of multipart uploads stand as proposed.
+6. Production volume and macOS durability: not decided yet.
 
 ## Context
 

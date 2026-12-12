@@ -1,5 +1,7 @@
 # Spike 01 Research: An Embeddable or Host-Managed S3-Compatible Store for Uploads
 
+> **Addendum (2026-12-11).** Spike 01 was written against Transect ticket 40 at `7937dd9`. On 2026-12-11 the maintainer moved the contract baseline to Transect `main` at `0902c4d7` (tickets 43 and 45), where a push is `PUT`, a first store answers `201` and a repeat `200`, and a repeat's SHA-256 is compared with the stored file's (`422` if it differs). The repeat path below confirms without comparing bytes; that no longer holds. Every storage option also needs a ledger of stored files that outlives the files, which this research did not cover, along with clearing out processed files, capacity, recovery and backups over the receiver's lifetime. The maintainer left the storage direction open and asked for [receiver spike 05](../issues/05-spike-compare-storage-options-over-the-receivers-lifetime.md). [Decision 0014](../../../docs/decisions/0014-s3-compatible-store-for-uploads.md) records the maintainer's answers. The text below is unchanged from the spike's hand-back.
+
 - **Date (UTC):** `2026-12-10`
 - **Ticket:** [01: Spike: an embeddable or host-managed S3-compatible store for uploads](../issues/01-spike-an-embeddable-or-host-managed-s3-compatible-store-for-uploads.md)
 - **Proposed decision record:** [Decision 0014](../../../docs/decisions/0014-s3-compatible-store-for-uploads.md)
