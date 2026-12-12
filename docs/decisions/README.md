@@ -49,7 +49,7 @@ Add each new record to the index below.
 | [0013](0013-release-targets.md) | Accepted | Release targets (GHCR for the image, GitHub release for distributions, no PyPI) |
 | [0014](0014-s3-compatible-store-for-uploads.md) | Proposed | Storage over the receiver's lifetime (local disk + split-table SQLite WAL ledger behind store and ledger boundaries; updated after receiver spike 05) |
 | [0015](0015-server-stack-and-cli.md) | Accepted | HTTP server stack and command-line framework (`FastAPI` on `Anycorn`, `Typer`, `anyio[trio]` shipped, one-shot `anyio.open_process` DuckDB check, `httpx2.ASGITransport` tests) |
-| [0016](0016-pact-for-the-push-contract.md) | Proposed | Pact for the push contract (golden fixtures proposed; amended 2026-12-11, choice open in receiver spike 04) |
+| [0016](0016-pact-for-the-push-contract.md) | Proposed | Pact for the push contract (do not adopt standalone or mixed; shared golden fixtures + cross-repo CI proposed in receiver spike 04) |
 
 ### Planned records (owned by other tickets)
 

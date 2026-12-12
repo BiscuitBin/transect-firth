@@ -1,6 +1,6 @@
 # 04: Spike: decide between Pact and golden fixtures for the push contract
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 **Blocked by:** 03 (Spike: evaluate Pact for the push contract)
 
