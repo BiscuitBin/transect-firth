@@ -4,7 +4,7 @@
 
 `transect-firth` is the MVP HTTP receiver (a first collector; see [docs/terminology.md](docs/terminology.md)) for [Transect](https://github.com/BiscuitBin/transect): the service that Transect's client pushes closed DuckDB database files to. It is not Transect's test receiver, which lives in Transect's own tests. Today only the installable package skeleton (`transect_firth.__version__`, `transect-firth --version`, `python -m transect_firth --version`, `--help`) and developer tooling exist; do not add receiver behaviour unless a ticket asks for it.
 
-The push contract belongs to Transect ([ticket 40's hand-back](https://github.com/BiscuitBin/transect/blob/7937dd912b361bfd509d9b732d189fcbc9136566/.scratch/client-spec/issues/40-decide-the-hand-over-and-the-test-receiver.md), `BiscuitBin/transect` at `7937dd9`). Any change to what Transect's client sends or expects is a Transect-side decision for the maintainer.
+The push contract belongs to Transect ([ticket 45's request](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L306-L323), which changes ticket 40's hand-back, `BiscuitBin/transect` at `0902c4d7`). Any change to what Transect's client sends or expects is a Transect-side decision for the maintainer.
 
 ## Setup and definition of done
 

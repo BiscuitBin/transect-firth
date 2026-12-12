@@ -21,7 +21,8 @@ The spike delivers:
 The maintainer set the baseline to Transect `main` at `0902c4d7` on 2026-12-11. Read [ticket 45's "The request as chosen"](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L306-L323) in full; it replaces spike 03's ticket 40 summary:
 
 - `PUT /v1/runs/<run id>/files/<file number>`, a closed DuckDB file as the body, `Content-Type: application/vnd.transect.duckdb; version=1`;
-- `201` for a first store and `200` for a repeat with a matching SHA-256, both with the confirmation body; `422` with the refusal body for a repeat whose bytes differ, and as the only refusal;
+- `201` for a first store and `200` for a repeat with a matching SHA-256, both with the confirmation body; `422` with the refusal body for a whole repeat whose bytes differ while the receiver still holds the stored file's hash, and as the only refusal; `200` for a whole repeat whose hash the receiver no longer holds, even if its bytes differ;
+- ordinary failures, never a repeat or a refusal, for a push of a file still being stored and for a body that ends short of `Content-Length`;
 - `415`, `500` (unreadable file, mismatched inner run id or file number, broken producer data, broken layout rule) and everything else are ordinary failures.
 
 The receiver's stack is FastAPI on Anycorn ([decision 0015](../../../docs/decisions/0015-server-stack-and-cli.md), Accepted).
@@ -29,7 +30,8 @@ The receiver's stack is FastAPI on Anycorn ([decision 0015](../../../docs/decisi
 ## Questions
 
 - [ ] Build a small receiver stand-in on FastAPI and Anycorn in `ai_tmp/`, and both checks against it: Pact provider verification (`pact-python` 4.x, with a gzipped pact file committed and decompressed into a temporary directory, as spike 03's Codex review found fits the 768 KiB hook limit) and a golden-fixture replay over `httpx2`'s ASGI transport. Run both on asyncio and trio.
-- [ ] Seed contract regressions into the stand-in (for example: `200` instead of `201` for a first store, a refusal body missing a key, a repeat confirmed without comparing hashes, a mismatched run id answered `422`, a redirect, an automatic `422 {"detail": ...}` treated as a refusal) and record which approach catches each. Include regressions inside the DuckDB file (producer data, layout rules) as well as on the wire.
+- [ ] Seed contract regressions into the stand-in and record which approach catches each. Give both suites explicit provider states (hash held, hash forgotten, store in progress). Examples: `200` instead of `201` for a first store; a refusal body missing a key; a repeat confirmed without comparing while its hash is still held; a forgotten-hash repeat refused instead of confirmed; a short body or a push during an unfinished store refused instead of failing ordinarily; a mismatched run id answered `422`; a redirect. Include regressions inside the DuckDB file (producer data, layout rules) as well as on the wire.
+- [ ] Both suites test the receiver only, so neither can show whether Transect's client keeps or deletes a file. Say which client-side checks need consumer tests with controlled responses (for example, that FastAPI's `422 {"detail": ...}` is treated as an ordinary failure, not a refusal), and mark that behaviour Unverified until the client's parser is exercised.
 - [ ] What each approach costs to keep current as Transect's contract moves (tickets 43 to 45 changed it within days), and who updates what in which repository.
 - [ ] Transect's side for each: dependencies and CI for Pact consumer tests in its Rust core and `transectpy` (re-verify spike 03's crate counts), and the golden-fixture export recipe the maintainer has already agreed to plan.
 - [ ] Whether a mix makes sense, for example golden fixtures for the file's contents and Pact for the HTTP answers, and what it would cost.

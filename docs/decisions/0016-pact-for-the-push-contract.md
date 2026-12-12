@@ -14,7 +14,7 @@ The maintainer answered some of this record's questions on 2026-12-11 and moved 
 - A repeat whose SHA-256 differs from the stored file's is refused with `422`.
 - `500` also covers broken producer data (ticket 43) and broken layout rules (ticket 45).
 
-The fixtures and interactions below were designed against `7937dd9`. They need new cases for these, such as a repeat with different bytes that expects the refusal body. The research's sensitivity to tickets 43 to 45 is now the main case, not a later one.
+The fixtures and interactions below were designed against `7937dd9`. They need new cases for these, each with an explicit provider state: a repeat with different bytes while the receiver still holds the stored file's hash expects the refusal body, but a whole repeat after the receiver has forgotten that hash expects `200` even if the bytes differ ([L311-L314](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L311-L314)). A push of a file still being stored, and a short body, expect ordinary failures. The research's sensitivity to tickets 43 to 45 is now the main case, not a later one.
 
 **Server stack.** [Decision 0015](0015-server-stack-and-cli.md) is Accepted with FastAPI on Anycorn, so provider verification would run against that stack rather than against all the candidates this record covers.
 

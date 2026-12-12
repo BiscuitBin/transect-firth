@@ -16,7 +16,7 @@ The maintainer answered some of this record's questions on 2026-12-11 and moved 
 
 **What this changes below.**
 
-- The repeat path must drain and hash the body, then compare the hash. Checking that the final path exists is not enough.
+- The repeat path must drain and hash the body, then compare the hash. Checking that the final path exists is not enough. A push of a file still being stored, and a body that ends short of `Content-Length`, are ordinary failures, never a repeat or a refusal ([L315-L316](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L315-L316)); the per-file lock must not turn a push that waited on an unfinished store into a repeat compared against a partial body.
 - Every storage option needs a ledger of stored files (run id, file number, SHA-256) that outlives the files themselves. Once a stored file is cleared out, neither a file-exists check nor S3's `If-None-Match: *` can catch a late repeat; it would get `201` and be processed twice. This record's "one store module" understated that, along with clearing out processed files, capacity, crash recovery and backups over the receiver's lifetime. Receiver spike 05 takes those up for each option.
 
 **Maintainer answers.**
