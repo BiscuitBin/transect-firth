@@ -1,6 +1,6 @@
 # 05: Spike: compare storage options over the receiver's lifetime
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** 01 (Spike: an embeddable or host-managed S3-compatible store for uploads), 02 (Spike: the server stack)
 
@@ -35,21 +35,21 @@ Checked on 2026-12-11 against VersityGW v1.12.0 (`830eaa9e`), RustFS 1.0.7 (`03c
 
 ## Questions
 
-- [ ] For each option, local disk, a VersityGW sidecar, a RustFS sidecar and external S3, say what we build and what the store provides for: the ledger (where it lives and how it is made durable), deciding when a file is processed and clearing it out, crash recovery, the SHA-256 comparison, capacity and disk-full behaviour, backups, observability, and sharing between several receiver replicas later.
-- [ ] Prototype the ledger and clearing-out for local disk, and for a RustFS sidecar (lifecycle expiry by tag, quota, metrics), and measure what you can: write path, repeat path, clearing out, and recovery after a kill. Run the sidecar in a local Kubernetes cluster if the sandbox allows, and say exactly what could not be run.
-- [ ] Validation timing for uploads through the receiver to an S3 store: compare running the DuckDB check on a local spool before the `201` (two writes) with confirming once S3 holds the bytes and checking afterwards with quarantine. The second lets the client delete a file that a check before `201` would have kept with a `500`, so it is a Transect-side contract change for the maintainer.
-- [ ] Client uploads: presigned URLs (spike 01's shape 2) and clients writing to S3 directly (shape 3). For each, set out the request flow, where the DuckDB check runs before the client deletes its copy, what Transect's client would need (TLS and its `openssl-sys` ban, S3 credentials), and how it squares with keeping the store private. These are Transect-side contract decisions for the maintainer.
-- [ ] Downstream reading: which option makes background processing and loading into DuckLake or Iceberg simplest, in the same pod and from elsewhere.
-- [ ] What each option needs from the production volume (`fsync`, hard links, extended attributes, UID 65532 with a read-only root), so the maintainer can answer 0014's volume question.
+- [x] For each option, local disk, a VersityGW sidecar, a RustFS sidecar and external S3, say what we build and what the store provides for: the ledger (where it lives and how it is made durable), deciding when a file is processed and clearing it out, crash recovery, the SHA-256 comparison, capacity and disk-full behaviour, backups, observability, and sharing between several receiver replicas later.
+- [x] Prototype the ledger and clearing-out for local disk, and for a RustFS sidecar (lifecycle expiry by tag, quota, metrics), and measure what you can: write path, repeat path, clearing out, and recovery after a kill. Run the sidecar in a local Kubernetes cluster if the sandbox allows, and say exactly what could not be run.
+- [x] Validation timing for uploads through the receiver to an S3 store: compare running the DuckDB check on a local spool before the `201` (two writes) with confirming once S3 holds the bytes and checking afterwards with quarantine. The second lets the client delete a file that a check before `201` would have kept with a `500`, so it is a Transect-side contract change for the maintainer.
+- [x] Client uploads: presigned URLs (spike 01's shape 2) and clients writing to S3 directly (shape 3). For each, set out the request flow, where the DuckDB check runs before the client deletes its copy, what Transect's client would need (TLS and its `openssl-sys` ban, S3 credentials), and how it squares with keeping the store private. These are Transect-side contract decisions for the maintainer.
+- [x] Downstream reading: which option makes background processing and loading into DuckLake or Iceberg simplest, in the same pod and from elsewhere.
+- [x] What each option needs from the production volume (`fsync`, hard links, extended attributes, UID 65532 with a read-only root), so the maintainer can answer 0014's volume question.
 
 ## Deliverables
 
-- [ ] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
-- [ ] The research file compares the options on every question, with an ownership table and the prototype measurements
-- [ ] Decision 0014 is updated with a recommendation and the questions only the maintainer can answer, including any contract change for Transect
-- [ ] The research file lists the follow-up tickets the recommendation implies, without writing them
+- [x] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
+- [x] The research file compares the options on every question, with an ownership table and the prototype measurements
+- [x] Decision 0014 is updated with a recommendation and the questions only the maintainer can answer, including any contract change for Transect
+- [x] The research file lists the follow-up tickets the recommendation implies, without writing them
 
 ## Before hand-back
 
-- [ ] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
-- [ ] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer
+- [x] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
+- [x] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer *(Hydrogen `gemini-4-hydrogen-xhigh` swarm review + orchestrator Codex round-1 review of `60e2475` + orchestrator Codex round-2 review of `6170a80`, all read-only on scratch copies with verified unchanged hashes; all 7 Hydrogen findings `H1`–`H7`, 11 Codex round-1 findings `C1`–`C11`, and 6 Codex round-2 findings `C2-1`–`C2-6` pasted verbatim and resolved with verdicts in PR #19)*
