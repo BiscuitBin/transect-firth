@@ -1,6 +1,6 @@
 # 04: Spike: decide between Pact and golden fixtures for the push contract
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** 03 (Spike: evaluate Pact for the push contract)
 
@@ -29,21 +29,21 @@ The receiver's stack is FastAPI on Anycorn ([decision 0015](../../../docs/decisi
 
 ## Questions
 
-- [ ] Build a small receiver stand-in on FastAPI and Anycorn in `ai_tmp/`, and both checks against it: Pact provider verification (`pact-python` 4.x, with a gzipped pact file committed and decompressed into a temporary directory, as spike 03's Codex review found fits the 768 KiB hook limit) and a golden-fixture replay over `httpx2`'s ASGI transport. Run both on asyncio and trio.
-- [ ] Seed contract regressions into the stand-in and record which approach catches each. Give both suites explicit provider states (hash held, hash forgotten, store in progress). Examples: `200` instead of `201` for a first store; a refusal body missing a key; a repeat confirmed without comparing while its hash is still held; a forgotten-hash repeat refused instead of confirmed; a short body or a push during an unfinished store refused instead of failing ordinarily; a mismatched run id answered `422`; a redirect. Include regressions inside the DuckDB file (producer data, layout rules) as well as on the wire.
-- [ ] Both suites test the receiver only, so neither can show whether Transect's client keeps or deletes a file. Say which client-side checks need consumer tests with controlled responses (for example, that FastAPI's `422 {"detail": ...}` is treated as an ordinary failure, not a refusal), and mark that behaviour Unverified until the client's parser is exercised.
-- [ ] What each approach costs to keep current as Transect's contract moves (tickets 43 to 45 changed it within days), and who updates what in which repository.
-- [ ] Transect's side for each: dependencies and CI for Pact consumer tests in its Rust core and `transectpy` (re-verify spike 03's crate counts), and the golden-fixture export recipe the maintainer has already agreed to plan.
-- [ ] Whether a mix makes sense, for example golden fixtures for the file's contents and Pact for the HTTP answers, and what it would cost.
+- [x] Build a small receiver stand-in on FastAPI and Anycorn in `ai_tmp/`, and both checks against it: Pact provider verification (`pact-python` 4.x, with a gzipped pact file committed and decompressed into a temporary directory, as spike 03's Codex review found fits the 768 KiB hook limit) and a golden-fixture replay over `httpx2`'s ASGI transport. Run both on asyncio and trio.
+- [x] Seed contract regressions into the stand-in and record which approach catches each. Give both suites explicit provider states (hash held, hash forgotten, store in progress). Examples: `200` instead of `201` for a first store; a refusal body missing a key; a repeat confirmed without comparing while its hash is still held; a forgotten-hash repeat refused instead of confirmed; a short body or a push during an unfinished store refused instead of failing ordinarily; a mismatched run id answered `422`; a redirect. Include regressions inside the DuckDB file (producer data, layout rules) as well as on the wire.
+- [x] Both suites test the receiver only, so neither can show whether Transect's client keeps or deletes a file. Say which client-side checks need consumer tests with controlled responses (for example, that FastAPI's `422 {"detail": ...}` is treated as an ordinary failure, not a refusal), and mark that behaviour Unverified until the client's parser is exercised.
+- [x] What each approach costs to keep current as Transect's contract moves (tickets 43 to 45 changed it within days), and who updates what in which repository.
+- [x] Transect's side for each: dependencies and CI for Pact consumer tests in its Rust core and `transectpy` (re-verify spike 03's crate counts), and the golden-fixture export recipe the maintainer has already agreed to plan.
+- [x] Whether a mix makes sense, for example golden fixtures for the file's contents and Pact for the HTTP answers, and what it would cost.
 
 ## Deliverables
 
-- [ ] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
-- [ ] The research file answers each question with the regression table from the prototypes
-- [ ] Decision 0016 is updated with a recommendation and the maintainer's remaining questions, and lists the Transect-side work either way
-- [ ] The research file lists the follow-up tickets the recommendation implies, in this repo and in Transect, without writing them
+- [x] Every claim cites a primary source, with its link and the date it was read. Anything not checked is marked "Unverified"
+- [x] The research file answers each question with the regression table from the prototypes
+- [x] Decision 0016 is updated with a recommendation and the maintainer's remaining questions, and lists the Transect-side work either way
+- [x] The research file lists the follow-up tickets the recommendation implies, in this repo and in Transect, without writing them
 
 ## Before hand-back
 
-- [ ] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
-- [ ] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer
+- [x] Rebase onto the current `main`, keeping every gate already there, then re-run `just check`
+- [x] Request two adversarial reviews of the research file and the decision record: one from Codex (the Codex plugin's adversarial-review), and one from Antigravity (`agy`), read-only, on a scratch copy outside the worktree whose hashes are checked unchanged afterwards. If one cannot run (quota, refusal or error), use the other alone and say so in the hand-back, quoting the error. Ask the reviewers to open the cited sources and challenge each claim. Fix or rebut each finding, and list each with its verdict and its reviewer
