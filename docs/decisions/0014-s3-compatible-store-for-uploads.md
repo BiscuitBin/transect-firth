@@ -2,7 +2,22 @@
 
 ## Status
 
-Proposed. Updated on `2026-12-12` following [receiver spike 05](../../.scratch/receiver-spikes/issues/05-spike-compare-storage-options-over-the-receivers-lifetime.md) (building on [spike 01](../../.scratch/receiver-spikes/research/01-an-s3-compatible-store-for-uploads.md) and the maintainer's `2026-12-11` answers). Remains **Proposed** until the maintainer approves it.
+Proposed. Updated on `2026-12-12` following [receiver spike 05](../../.scratch/receiver-spikes/issues/05-spike-compare-storage-options-over-the-receivers-lifetime.md) (building on [spike 01](../../.scratch/receiver-spikes/research/01-an-s3-compatible-store-for-uploads.md) and the maintainer's `2026-12-11` answers). Remains **Proposed** until the maintainer approves it. Amended on `2026-12-15` with the maintainer's answers to some of the questions below; the storage direction is still open.
+
+## Amendment (2026-12-15)
+
+The maintainer answered these of the [maintainer questions](#maintainer-questions) on `2026-12-15`. The others stay open, and the record stays **Proposed**.
+
+- **Question 1 (MVP storage direction):** not decided yet.
+- **Question 2 (validation timing if S3 is used):** not decided yet.
+- **Question 3 (client uploads):** clients writing to S3 directly (shape 3) are **ruled out**. Presigned URLs (shapes 2a and 2b) stay open as a possible future Transect contract change; they are not part of the MVP, which keeps Transect's push contract at `0902c4d7`.
+  - TLS is not what rules client uploads out. Transect ticket 40 makes a push plain HTTP and refuses an endpoint that isn't `http` ([`L460`](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/40-decide-the-hand-over-and-the-test-receiver.md#L460), [`L478`](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/40-decide-the-hand-over-and-the-test-receiver.md#L478)), and a self-hosted S3-compatible store can serve presigned URLs over plain HTTP on the trusted private network, since SigV4 signs the request rather than the connection (not tested in spike 05). This narrows the research file's change C5 (TLS in the client): it applies only to a store that requires HTTPS.
+  - Presigned URLs still need clients to reach the store, which gives up keeping it private to the receiver; a push of several requests; a download back to the receiver so the DuckDB check runs before the client deletes its copy; and a rewrite of Transect's test receiver (changes C1–C4, C6 and C7 in the research file).
+  - DuckDB offers no upload path for the file as it is. Transect at `0902c4d7` depends on neither DuckDB nor an HTTP client (checked `2026-12-15` across its `Cargo.toml` files), and DuckDB's `httpfs` cannot write a `.duckdb` file to S3 (spike 05).
+- **Question 4 (volume, restore durability, macOS):**
+  - The production volume and restore durability (replicated storage that loses no confirmed file, or periodic snapshots with ingestion paused after a restore) are not decided yet.
+  - macOS is for local development only. The receiver does not need `fcntl.F_FULLFSYNC` or SQLite's `PRAGMA fullfsync = ON` to survive power loss there; crash durability is required on Linux deployments.
+- **Question 5 (defaults):** **accepted** as configurable starting points for the implementation tickets, to be tuned once the production volume is known: keep the most recent `1,000,000` SHA-256 hashes, a soft watermark at `75%`, and a hard watermark at `85%` with at least `max(1 GiB, 10%)` kept free, answering new pushes with `507` above it while still confirming repeats.
 
 ## Context
 
