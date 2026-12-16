@@ -2,7 +2,16 @@
 
 ## Status
 
-Proposed. Updated on `2026-12-12` by [receiver spike 04](../../.scratch/receiver-spikes/issues/04-spike-decide-between-pact-and-golden-fixtures.md) after building and comparing both suites against FastAPI on Anycorn under Transect `0902c4d7`. Stays **Proposed** until the maintainer approves it.
+Proposed. Updated on `2026-12-12` by [receiver spike 04](../../.scratch/receiver-spikes/issues/04-spike-decide-between-pact-and-golden-fixtures.md) after building and comparing both suites against FastAPI on Anycorn under Transect `0902c4d7`. Stays **Proposed** until the maintainer approves it. Amended on `2026-12-15`: the maintainer dropped Pact; the replacement plan is still open.
+
+## Amendment (2026-12-15)
+
+The maintainer answered the [maintainer questions](#maintainer-questions) on `2026-12-15`. The record stays **Proposed**.
+
+- **Question 1 (final contract-testing choice):** **Pact is dropped**, standalone and mixed. The replacement plan (shared golden fixtures, the loopback short-body test and the Phase 2 cross-repo CI) is not approved yet; its details are to be decided.
+- **Question 2 (where a candidate client is tested before release):** not decided yet.
+- **Question 3 (starting `fixtures/push-v1/` at `0902c4d7`):** not decided yet.
+- If presigned URLs are ever adopted ([decision 0014](0014-s3-compatible-store-for-uploads.md) keeps them open as a future Transect contract change), how that control plane is tested is decided then.
 
 ## Context
 
