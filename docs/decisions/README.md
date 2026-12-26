@@ -50,6 +50,7 @@ Add each new record to the index below.
 | [0014](0014-s3-compatible-store-for-uploads.md) | Proposed | Storage over the receiver's lifetime (local disk + split-table SQLite WAL ledger proposed in receiver spike 05; amended 2026-12-15: direct client uploads ruled out, storage direction open) |
 | [0015](0015-server-stack-and-cli.md) | Accepted | HTTP server stack and command-line framework (`FastAPI` on `Anycorn`, `Typer`, `anyio[trio]` shipped, one-shot `anyio.open_process` DuckDB check, `httpx2.ASGITransport` tests) |
 | [0016](0016-pact-for-the-push-contract.md) | Proposed | Pact for the push contract (amended 2026-12-15: Pact dropped; golden fixtures + cross-repo CI proposed in receiver spike 04, plan open) |
+| [0017](0017-first-receiver.md) | Proposed | The first receiver (built, not approved: 0014's local disk + SQLite behind protocols, its limits, and its answers where the push contract is silent) |
 
 ### Planned records (owned by other tickets)
 

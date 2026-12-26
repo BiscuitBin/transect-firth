@@ -2,7 +2,7 @@
 
 `AGENTS.md` is the single source of agent instructions for `transect-firth` (`CLAUDE.md` contains only `@AGENTS.md`).
 
-`transect-firth` is the MVP HTTP receiver (a first collector; see [docs/terminology.md](docs/terminology.md)) for [Transect](https://github.com/BiscuitBin/transect): the service that Transect's client pushes closed DuckDB database files to. It is not Transect's test receiver, which lives in Transect's own tests. Today only the installable package skeleton (`transect_firth.__version__`, `transect-firth --version`, `python -m transect_firth --version`, `--help`) and developer tooling exist; do not add receiver behaviour unless a ticket asks for it.
+`transect-firth` is the MVP HTTP receiver (a first collector; see [docs/terminology.md](docs/terminology.md)) for [Transect](https://github.com/BiscuitBin/transect): the service that Transect's client pushes closed DuckDB database files to. It is not Transect's test receiver, which lives in Transect's own tests. [Ticket 01](.scratch/receiver/issues/01-build-the-first-receiver.md) built the first receiver: `transect-firth serve`, with the push route and `GET /healthz` ([docs/run-the-receiver.md](docs/run-the-receiver.md)). Its storage and limits are Proposed, not approved ([decision 0017](docs/decisions/0017-first-receiver.md)). Do not add receiver behaviour unless a ticket asks for it.
 
 The push contract belongs to Transect ([ticket 45's request](https://github.com/BiscuitBin/transect/blob/0902c4d7/.scratch/client-spec/issues/45-decide-the-file-layouts-types-and-constraints.md#L306-L323), which changes ticket 40's hand-back, `BiscuitBin/transect` at `0902c4d7`). Any change to what Transect's client sends or expects is a Transect-side decision for the maintainer.
 

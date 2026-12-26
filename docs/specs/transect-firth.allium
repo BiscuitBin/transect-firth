@@ -1,18 +1,21 @@
 -- allium: 3
 -- transect-firth.allium
 
--- Scope: the installable `transect-firth` package skeleton and its command-line
---   version entry point (`transect_firth.__version__`, `transect-firth`, and
---   `python -m transect_firth`).
+-- Scope: the installable `transect-firth` package, its command-line version
+--   entry point (`transect_firth.__version__`, `transect-firth`, and
+--   `python -m transect_firth`), and the first receiver: `transect-firth serve`,
+--   the push of a database file, its answers, and the health check.
 -- Excludes:
---   - All receiver behaviour (HTTP ingest, database file storage, confirmation,
---     and refusal). No receiver behaviour exists yet.
+--   - The push contract itself. Transect owns it (`BiscuitBin/transect` at
+--     `0902c4d7`, ticket 45, "The request as chosen" and "Layout version 1").
+--     This module states what the receiver answers under it.
+--   - Clearing out stored files, forgetting old hashes, sign-in, TLS, metrics
+--     and object storage. None is built.
 --   - Developer tooling, CI workflows, and packaging mechanics.
 -- Evidence:
 --   - pyproject.toml (`[project].version`, `[project.scripts]`)
---   - src/transect_firth/__init__.py
---   - src/transect_firth/cli.py
---   - src/transect_firth/__main__.py
+--   - src/transect_firth/
+--   - .scratch/receiver/issues/01-build-the-first-receiver.md
 
 ------------------------------------------------------------
 -- Enumerations
@@ -23,6 +26,28 @@ enum InvocationForm { console_script | module_entry }
 enum CliArgumentKind { version_flag | help_flag | no_arguments | unrecognized_arguments }
 
 enum CliOutcome { printed_version | printed_help | usage_error }
+
+-- What one push is answered. Only `stored_first` and `confirmed_again` are
+-- confirmations, and only `refused_differing` is a refusal. Every other answer
+-- is an ordinary failure: the client keeps the file and pushes it again.
+enum PushAnswer {
+    stored_first
+    | confirmed_again
+    | refused_differing
+    | path_unknown
+    | format_unknown
+    | still_storing
+    | length_unknown
+    | body_short
+    | too_large
+    | file_broken
+    | storing_failed
+}
+
+-- How a first push of a file ended, once its body was read as far as it goes.
+enum StoringOutcome { body_ended_short | contents_broken | storage_failed | safely_stored }
+
+enum StopSignal { sigterm | sigint }
 
 ------------------------------------------------------------
 -- Entities
@@ -101,6 +126,102 @@ entity CliInvocation {
             stderr_names_offending_argument = true and
             offending_argument != null
     }
+}
+
+-- One push as it arrives: `PUT /v1/runs/<run id>/files/<file number>` with a
+-- body.
+entity PushRequest {
+    -- The run id is a lower-case UUID with hyphens, and the file number is an
+    -- ASCII decimal from 1 to 9223372036854775807. Leading zeros are dropped.
+    path_names_a_file: Boolean
+    run_id: String
+    file_number: Integer
+    -- `Content-Type: application/vnd.transect.duckdb; version=1`.
+    format_known: Boolean
+    -- Whether there is a `Content-Length` that can be read.
+    size_declared: Boolean
+    -- `Content-Length`: how long the client said the body is; 0 without one.
+    declared_size: Integer
+    -- Whether exactly `declared_size` bytes arrived.
+    body_complete: Boolean
+    -- The SHA-256 of the body as received.
+    body_sha256: String
+}
+
+-- One database file, named by its run id and file number. `storing` lasts only
+-- while its first push is answered. A `dropped` file was never confirmed, and
+-- the next push of it is a first push again. A `stored` file is never
+-- forgotten.
+entity DatabaseFile {
+    run_id: String
+    file_number: Integer
+    status: storing | stored | dropped
+    -- How its first push ended; null while it is still being stored.
+    outcome: StoringOutcome?
+    -- The SHA-256 of the body as received, kept beside the record that the file
+    -- was stored; null once the receiver no longer holds it. The stored copy is
+    -- never hashed again.
+    sha256: String?
+
+    transitions status {
+        storing -> stored
+        storing -> dropped
+        terminal: stored, dropped
+    }
+}
+
+-- The answer to one push.
+entity PushResponse {
+    request: PushRequest
+    answer: PushAnswer
+    status_code: Integer
+    is_confirmation: Boolean
+    is_refusal: Boolean
+
+    invariant ConfirmationContract {
+        is_confirmation = (answer = stored_first or answer = confirmed_again)
+    }
+
+    invariant RefusalContract {
+        is_refusal = (answer = refused_differing)
+    }
+
+    invariant RefusalAloneIs422 {
+        (status_code = 422) = is_refusal
+    }
+}
+
+-- One run of `transect-firth serve`. Two never share a data directory.
+entity Receiver {
+    data_directory: String
+    host: String
+    port: Integer
+    max_file_size: Integer
+    status: serving | stopped
+    stopped_by: StopSignal?
+    exit_code: Integer?
+
+    transitions status {
+        serving -> stopped
+        terminal: stopped
+    }
+}
+
+entity HealthReport {
+    receiver: Receiver
+    status_code: Integer
+}
+
+------------------------------------------------------------
+-- Config
+------------------------------------------------------------
+
+config {
+    -- `--host`, `--port` and `--max-file-size` of `transect-firth serve`. The
+    -- maintainer has not approved the largest size (256 MiB).
+    default_host: String = "127.0.0.1"
+    default_port: Integer = 8080
+    default_max_file_size: Integer = 268_435_456
 }
 
 ------------------------------------------------------------
@@ -183,6 +304,271 @@ rule ReportUnrecognizedArguments {
     )
 }
 
+-- Serving.
+
+rule StartServing {
+    when: ServeInvoked(caller, data_directory, host, port, max_file_size)
+    requires: not exists Receiver{data_directory: data_directory, status: serving}
+    ensures: Receiver.created(
+        data_directory: data_directory,
+        host: host ?? config.default_host,
+        port: port ?? config.default_port,
+        max_file_size: max_file_size ?? config.default_max_file_size,
+        status: serving,
+        stopped_by: null,
+        exit_code: null
+    )
+}
+
+rule StopOnSignal {
+    when: StopSignalled(caller, receiver, signal)
+    requires: receiver.status = serving
+    requires: signal = sigterm or signal = sigint
+    ensures: receiver.status = stopped
+    ensures: receiver.stopped_by = signal
+    ensures: receiver.exit_code = 0
+}
+
+rule ReportHealth {
+    when: HealthAsked(client, receiver)
+    requires: receiver.status = serving
+    ensures: HealthReport.created(receiver: receiver, status_code: 200)
+}
+
+-- A push. The rules below are in the contract's order, and each one's
+-- requirements leave out what an earlier one answered.
+
+rule AnswerUnknownPath {
+    when: FilePushed(client, receiver, request)
+    requires: receiver.status = serving
+    requires: not request.path_names_a_file
+    ensures: PushResponse.created(
+        request: request,
+        answer: path_unknown,
+        status_code: 404,
+        is_confirmation: false,
+        is_refusal: false
+    )
+}
+
+-- The format is read from the header first, on every push, repeats included.
+rule AnswerUnknownFormat {
+    when: FilePushed(client, receiver, request)
+    requires: receiver.status = serving
+    requires: request.path_names_a_file
+    requires: not request.format_known
+    ensures: PushResponse.created(
+        request: request,
+        answer: format_unknown,
+        status_code: 415,
+        is_confirmation: false,
+        is_refusal: false
+    )
+}
+
+-- A push of a file that is still being stored is neither a repeat nor refused.
+-- A file counts as being stored from the moment its push is looked up.
+rule AnswerStillStoring {
+    when: FilePushed(client, receiver, request)
+    requires: receiver.status = serving
+    requires: request.path_names_a_file and request.format_known
+    requires: exists DatabaseFile{run_id: request.run_id, file_number: request.file_number, status: storing}
+    ensures: PushResponse.created(
+        request: request,
+        answer: still_storing,
+        status_code: 503,
+        is_confirmation: false,
+        is_refusal: false
+    )
+}
+
+-- Without its length, a body that broke off cannot be told from a whole one, so
+-- nothing can be stored or compared.
+rule AnswerUnknownLength {
+    when: FilePushed(client, receiver, request)
+    requires: receiver.status = serving
+    requires: request.path_names_a_file and request.format_known
+    requires: not exists DatabaseFile{run_id: request.run_id, file_number: request.file_number, status: storing}
+    requires: not request.size_declared
+    ensures: PushResponse.created(
+        request: request,
+        answer: length_unknown,
+        status_code: 411,
+        is_confirmation: false,
+        is_refusal: false
+    )
+}
+
+-- A repeat: the run id and file number of a stored file. Nothing is stored,
+-- whatever the body holds and however large it is.
+
+rule AnswerShortRepeat {
+    when: FilePushed(client, receiver, request)
+    let stored = DatabaseFile{run_id: request.run_id, file_number: request.file_number, status: stored}
+    requires: receiver.status = serving
+    requires: request.path_names_a_file and request.format_known and request.size_declared
+    requires: exists stored
+    requires: not request.body_complete
+    ensures: PushResponse.created(
+        request: request,
+        answer: body_short,
+        status_code: 400,
+        is_confirmation: false,
+        is_refusal: false
+    )
+}
+
+rule ConfirmRepeat {
+    when: FilePushed(client, receiver, request)
+    let stored = DatabaseFile{run_id: request.run_id, file_number: request.file_number, status: stored}
+    requires: receiver.status = serving
+    requires: request.path_names_a_file and request.format_known and request.size_declared
+    requires: exists stored
+    requires: request.body_complete
+    requires: stored.sha256 = null or stored.sha256 = request.body_sha256
+    ensures: PushResponse.created(
+        request: request,
+        answer: confirmed_again,
+        status_code: 200,
+        is_confirmation: true,
+        is_refusal: false
+    )
+}
+
+rule RefuseDifferingRepeat {
+    when: FilePushed(client, receiver, request)
+    let stored = DatabaseFile{run_id: request.run_id, file_number: request.file_number, status: stored}
+    requires: receiver.status = serving
+    requires: request.path_names_a_file and request.format_known and request.size_declared
+    requires: exists stored
+    requires: request.body_complete
+    requires: stored.sha256 != null and stored.sha256 != request.body_sha256
+    ensures: PushResponse.created(
+        request: request,
+        answer: refused_differing,
+        status_code: 422,
+        is_confirmation: false,
+        is_refusal: true
+    )
+}
+
+-- A first push. The declared size is checked only now, after a repeat would
+-- have been recognised.
+
+rule AnswerTooLarge {
+    when: FilePushed(client, receiver, request)
+    requires: receiver.status = serving
+    requires: request.path_names_a_file and request.format_known and request.size_declared
+    requires: not exists DatabaseFile{run_id: request.run_id, file_number: request.file_number, status: storing}
+    requires: not exists DatabaseFile{run_id: request.run_id, file_number: request.file_number, status: stored}
+    requires: request.declared_size > receiver.max_file_size
+    ensures: PushResponse.created(
+        request: request,
+        answer: too_large,
+        status_code: 413,
+        is_confirmation: false,
+        is_refusal: false
+    )
+}
+
+rule BeginStoring {
+    when: FilePushed(client, receiver, request)
+    requires: receiver.status = serving
+    requires: request.path_names_a_file and request.format_known and request.size_declared
+    requires: not exists DatabaseFile{run_id: request.run_id, file_number: request.file_number, status: storing}
+    requires: not exists DatabaseFile{run_id: request.run_id, file_number: request.file_number, status: stored}
+    requires: request.declared_size <= receiver.max_file_size
+    ensures: DatabaseFile.created(
+        run_id: request.run_id,
+        file_number: request.file_number,
+        status: storing,
+        outcome: null,
+        sha256: null
+    )
+}
+
+-- The first push of a file ends in one of four ways. The three that do not
+-- confirm it are ordinary failures.
+
+rule DropShortFile {
+    when: StoringEnded(receiver, file, request, outcome)
+    requires: file.status = storing
+    requires: outcome = body_ended_short
+    ensures: file.status = dropped
+    ensures: file.outcome = outcome
+    ensures: PushResponse.created(
+        request: request,
+        answer: body_short,
+        status_code: 400,
+        is_confirmation: false,
+        is_refusal: false
+    )
+}
+
+-- DuckDB cannot read the file, or it breaks a rule of layout version 1 (see
+-- `LayoutVersionOne` below).
+rule DropBrokenFile {
+    when: StoringEnded(receiver, file, request, outcome)
+    requires: file.status = storing
+    requires: outcome = contents_broken
+    ensures: file.status = dropped
+    ensures: file.outcome = outcome
+    ensures: PushResponse.created(
+        request: request,
+        answer: file_broken,
+        status_code: 500,
+        is_confirmation: false,
+        is_refusal: false
+    )
+}
+
+-- The disk, the record of stored files or the check itself failed. If only the
+-- record failed, the file stays in the data directory, unconfirmed, until the
+-- next push of it replaces it.
+rule DropFileThatFailedToStore {
+    when: StoringEnded(receiver, file, request, outcome)
+    requires: file.status = storing
+    requires: outcome = storage_failed
+    ensures: file.status = dropped
+    ensures: file.outcome = outcome
+    ensures: PushResponse.created(
+        request: request,
+        answer: storing_failed,
+        status_code: 500,
+        is_confirmation: false,
+        is_refusal: false
+    )
+}
+
+rule ConfirmStoredFile {
+    when: StoringEnded(receiver, file, request, outcome)
+    requires: file.status = storing
+    requires: outcome = safely_stored
+    ensures: file.status = stored
+    ensures: file.outcome = outcome
+    ensures: file.sha256 = request.body_sha256
+    ensures: PushResponse.created(
+        request: request,
+        answer: stored_first,
+        status_code: 201,
+        is_confirmation: true,
+        is_refusal: false
+    )
+}
+
+------------------------------------------------------------
+-- Invariants
+------------------------------------------------------------
+
+-- A run id and file number name one stored file for as long as the receiver
+-- keeps its data directory.
+invariant OneStoredFileForEachName {
+    for a in DatabaseFiles:
+        for b in DatabaseFiles:
+            a != b and a.run_id = b.run_id and a.file_number = b.file_number
+            implies a.status = dropped or b.status = dropped
+}
+
 ------------------------------------------------------------
 -- Surfaces
 ------------------------------------------------------------
@@ -226,4 +612,113 @@ surface CommandLine {
         -- Unrecognized flags or positional arguments write nothing to stdout,
         -- write the argparse usage line followed by an unrecognized-arguments
         -- error naming the offending argument to stderr, and exit 2.
+}
+
+surface ServeCommand {
+    facing caller: Caller
+
+    context receiver: Receiver
+
+    exposes:
+        receiver.data_directory
+        receiver.host
+        receiver.port
+        receiver.max_file_size
+        receiver.stopped_by
+        receiver.exit_code
+
+    provides:
+        ServeInvoked(caller, data_directory, host, port, max_file_size)
+        StopSignalled(caller, receiver, signal)
+            when receiver.status = serving
+
+    @guarantee ServeOptions
+        -- `transect-firth serve --data-dir <dir>` takes `--host`, `--port` and
+        -- `--max-file-size <bytes>`. Without `--data-dir` it is a usage error
+        -- and exits 2.
+
+    @guarantee CleanStop
+        -- SIGTERM and SIGINT stop new connections, let a push that is being
+        -- answered finish within a bounded time, and exit 0. A push cut off by
+        -- the stop gets no confirmation.
+
+    @guarantee AStartDeletesNoStoredFile
+        -- A start removes the staging files that an earlier stop or crash left.
+        -- It never deletes a file under its final name, even one with no record
+        -- that it was stored: such a file was either never confirmed, or was
+        -- confirmed before the record was lost or replaced by an older copy.
+
+    @guarantee RefusesAnUnsafeDataDirectory
+        -- A start fails, and changes nothing, when another receiver holds the
+        -- data directory.
+
+    @guarantee ReportsAStartThatFailed
+        -- A start that fails writes one line to stderr that says why and exits 1.
+}
+
+surface PushRoute {
+    facing client: Caller
+
+    context request: PushRequest
+
+    provides:
+        FilePushed(client, receiver, request)
+        StoringEnded(receiver, file, request, outcome)
+
+    @guarantee Bodies
+        -- A confirmation is JSON, `{"confirmed": true, "run_id": "<run id>",
+        -- "file": <number>}`, and has no `Location` header. A refusal is JSON,
+        -- `{"refused": true, "run_id": "<run id>", "file": <number>,
+        -- "reason": "the repeat's bytes differ from the stored file"}`. Every
+        -- other answer to a push is JSON, `{"error": "<text>"}`, and so is that
+        -- to any request the receiver has no route for: 404 for its path, or
+        -- 405 for its method. A request the HTTP server itself rejects as
+        -- malformed, such as a path that is not UTF-8, never reaches the
+        -- receiver: it gets a bare 400 with no body and no line in the log.
+
+    @guarantee ConfirmedOnlyOnceSafelyStored
+        -- A first store is confirmed only after the whole file, its name in the
+        -- data directory and the record that it was stored are all flushed to
+        -- the disk. Killing the receiver at any moment never loses a confirmed
+        -- file. Flushing is meant to give the same for a power loss, which has
+        -- not been verified.
+
+    @guarantee LayoutVersionOne
+        -- A file is stored only when it is a DuckDB database that keeps layout
+        -- version 1: `transect.file` is one row that names layout version 1 and
+        -- the run id and file number of the path; each row of
+        -- `transect.producers` has a run id, held once, and a service; each row
+        -- of `transect.tables` names a table once, with a definition that has
+        -- its six keys; each table has the `_transect_` columns, the level
+        -- columns of its definition and no other `_transect_tenant_` column,
+        -- and its declared columns; each data row names a producer of the file,
+        -- has a position of 1 or more that its run holds once in the file, an
+        -- observed time and an attribution, and has every tenant level exactly
+        -- when it is attributed; and a keyed state table has at most one row
+        -- for each slot, whichever runs wrote it.
+
+    @guarantee WhatTheLayoutCheckIgnores
+        -- Tables, columns and definition keys that layout version 1 does not
+        -- name. A file with no data rows, a file whose runs differ from the run
+        -- that names it, and a file with several producers are all valid.
+
+    @guarantee TheAnswerArrives
+        -- An answer that does not need the body is sent after the body is read,
+        -- up to 64 MiB and 15 seconds, so that a client still sending it can read
+        -- the answer. Past either bound the answer closes the connection, and may
+        -- be lost with it. A repeat's body is always read to its end.
+}
+
+surface HealthRoute {
+    facing client: Caller
+
+    context receiver: Receiver
+
+    provides:
+        HealthAsked(client, receiver)
+            when receiver.status = serving
+
+    @guarantee HealthBody
+        -- `GET /healthz` answers 200 with `{"status": "ok"}` while the receiver
+        -- accepts pushes. It checks nothing else.
 }

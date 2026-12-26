@@ -423,7 +423,17 @@ async def test_sdist_and_wheel_exclude_tickets_ci_fixtures_scratch_and_container
     assert wheel_pkg_names == {
         "transect_firth/__init__.py",
         "transect_firth/__main__.py",
+        "transect_firth/_validate_duckdb.py",
+        "transect_firth/app.py",
         "transect_firth/cli.py",
+        "transect_firth/definition.py",
+        "transect_firth/file_id.py",
+        "transect_firth/file_store.py",
+        "transect_firth/layout.py",
+        "transect_firth/ledger.py",
+        "transect_firth/serving.py",
+        "transect_firth/storage.py",
+        "transect_firth/validator.py",
         "transect_firth/py.typed",
     }, wheel_pkg_names
 
@@ -699,6 +709,33 @@ async def test_smoke_fails_on_missing_py_typed_and_version_mismatch(
     assert res_missing.returncode != 0
     assert "__version__" in res_missing.stderr
     assert "Traceback" not in res_missing.stderr
+
+
+@pytest.mark.anyio
+async def test_smoke_fails_on_requirements_pyproject_does_not_declare(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+) -> None:
+    """A wheel that requires more than `[project].dependencies` declares is rejected."""
+    _dist_dir, wheel, _sdist = built_dist
+    metadata_name = next(
+        name for name in zipfile.ZipFile(wheel).namelist() if name.endswith(".dist-info/METADATA")
+    )
+    metadata = zipfile.ZipFile(wheel).read(metadata_name)
+
+    extra = _repack_wheel(
+        wheel,
+        tmp_path / "extra" / wheel.name,
+        replace={
+            metadata_name: metadata.replace(
+                b"Requires-Dist:", b"Requires-Dist: requests>=2\nRequires-Dist:", 1
+            )
+        },
+    )
+    result = await _run_smoke("--wheel", str(extra))
+    assert result.returncode != 0
+    assert "wheel metadata declares runtime dependencies" in result.stderr
+    assert "requests>=2" in result.stderr
 
 
 @pytest.mark.anyio

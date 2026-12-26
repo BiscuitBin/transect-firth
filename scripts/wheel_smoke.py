@@ -21,6 +21,7 @@ import sys
 import sysconfig
 import tarfile
 import tempfile
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -39,7 +40,17 @@ REQUIRED_SDIST_FILES: frozenset[str] = frozenset(
         "LICENSE",
         "src/transect_firth/__init__.py",
         "src/transect_firth/__main__.py",
+        "src/transect_firth/_validate_duckdb.py",
+        "src/transect_firth/app.py",
         "src/transect_firth/cli.py",
+        "src/transect_firth/definition.py",
+        "src/transect_firth/file_id.py",
+        "src/transect_firth/file_store.py",
+        "src/transect_firth/layout.py",
+        "src/transect_firth/ledger.py",
+        "src/transect_firth/serving.py",
+        "src/transect_firth/storage.py",
+        "src/transect_firth/validator.py",
         "src/transect_firth/py.typed",
     }
 )
@@ -83,21 +94,30 @@ REQUIRED_PACKAGE_FILES: frozenset[str] = frozenset(
     {
         "transect_firth/__init__.py",
         "transect_firth/__main__.py",
+        "transect_firth/_validate_duckdb.py",
+        "transect_firth/app.py",
         "transect_firth/cli.py",
+        "transect_firth/definition.py",
+        "transect_firth/file_id.py",
+        "transect_firth/file_store.py",
+        "transect_firth/layout.py",
+        "transect_firth/ledger.py",
+        "transect_firth/serving.py",
+        "transect_firth/storage.py",
+        "transect_firth/validator.py",
         "transect_firth/py.typed",
     }
 )
 DEV_ONLY_MODULES: tuple[str, ...] = (
     "alliumpy",
-    "anyio",
     "coverage",
+    "httpx2",
     "mypy",
     "prek",
     "pytest",
     "ruamel",
     "ruff",
     "tach",
-    "trio",
 )
 STRIPPED_ENV_VARS: frozenset[str] = frozenset(
     {
@@ -117,6 +137,7 @@ STRIPPED_ENV_VARS: frozenset[str] = frozenset(
         "UV_CONFIG_FILE",
     }
 )
+_REQUIREMENT_RE = re.compile(r"^([A-Za-z0-9._-]+)\s*(?:\[([^\]]*)\])?\s*([^;]*)$")
 _EXECUTABLE_PTH_LINE_RE = re.compile(r"^\s*import(?:\s|$)")
 STDLIB_ROOTS: frozenset[str] = frozenset(sys.stdlib_module_names) | frozenset(
     sys.builtin_module_names
@@ -529,12 +550,15 @@ def _classify_installed_files(
 def _check_no_unrecorded_site_files(
     site_dirs: tuple[Path, ...], recorded_paths: set[Path]
 ) -> None:
-    """When the package has no runtime dependencies, reject unrecorded files in `site-packages`.
+    """Reject files in `site-packages` that no installed distribution records.
 
     Raises:
         _SmokeError: If any unrecorded file (such as a rogue `.pth` or stdlib shadow) exists in
             `site-packages`.
     """
+    known_paths = set(recorded_paths)
+    for dist in importlib.metadata.distributions(path=[str(entry) for entry in site_dirs]):
+        known_paths.update(Path(str(entry.locate())).resolve() for entry in dist.files or ())
     unrecorded: list[str] = []
     for site_dir in site_dirs:
         for path in sorted(site_dir.rglob("*")):
@@ -543,7 +567,7 @@ def _check_no_unrecorded_site_files(
             rel = path.relative_to(site_dir)
             if "__pycache__" in rel.parts or path.suffix in {".pyc", ".pyo"}:
                 continue
-            if path.resolve() not in recorded_paths:
+            if path.resolve() not in known_paths:
                 unrecorded.append(rel.as_posix())
     if unrecorded:
         msg = f"clean venv site-packages contains unrecorded files: {unrecorded}"
@@ -585,7 +609,45 @@ def _check_installed_files(version: str, site_dirs: tuple[Path, ...]) -> None:
     _check_no_unrecorded_site_files(site_dirs, recorded_paths)
 
 
-def _check_installed_metadata() -> None:
+def _parse_requirement(requirement: str) -> tuple[str, frozenset[str], frozenset[str]]:
+    """Split a requirement so that two spellings of one compare equal.
+
+    Returns:
+        Tuple of `(name, extras, version_specifiers)`.
+
+    Raises:
+        _SmokeError: If the requirement has a marker or cannot be parsed.
+    """
+    match = _REQUIREMENT_RE.match(requirement.strip())
+    if match is None:
+        msg = f"cannot parse runtime requirement: {requirement!r}"
+        raise _SmokeError(msg)
+    name, extras, specifiers = match.groups()
+    return (
+        re.sub(r"[-_.]+", "-", name).lower(),
+        frozenset(part.strip() for part in (extras or "").split(",") if part.strip()),
+        frozenset(part.strip() for part in specifiers.split(",") if part.strip()),
+    )
+
+
+def _check_runtime_requirements(repo_root: Path) -> None:
+    """Verify the wheel requires what `pyproject.toml` declares, and nothing else.
+
+    Raises:
+        _SmokeError: If the wheel's requirements differ from `[project].dependencies`.
+    """
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = pyproject["project"]["dependencies"]
+    requires = importlib.metadata.requires("transect-firth") or []
+    if set(map(_parse_requirement, requires)) != set(map(_parse_requirement, declared)):
+        msg = (
+            f"wheel metadata declares runtime dependencies {requires!r}, "
+            f"pyproject.toml declares {declared!r}"
+        )
+        raise _SmokeError(msg)
+
+
+def _check_installed_metadata(repo_root: Path) -> None:
     """Verify core metadata, runtime dependencies, and console script entry point.
 
     Raises:
@@ -605,10 +667,7 @@ def _check_installed_metadata() -> None:
     if "Typing :: Typed" not in classifiers:
         msg = "classifier 'Typing :: Typed' is missing from wheel metadata"
         raise _SmokeError(msg)
-    requires = importlib.metadata.requires("transect-firth") or []
-    if requires:
-        msg = f"unexpected runtime dependencies declared in wheel metadata: {requires!r}"
-        raise _SmokeError(msg)
+    _check_runtime_requirements(repo_root)
     entry_points = sorted(
         (ep.group, ep.name, ep.value)
         for ep in importlib.metadata.distribution("transect-firth").entry_points
@@ -678,7 +737,7 @@ def _run_api_checks(venv_dir: Path, repo_root: Path) -> str:
         msg = f"transect_firth.__all__ is {getattr(transect_firth, '__all__', None)!r}"
         raise _SmokeError(msg)
 
-    _check_installed_metadata()
+    _check_installed_metadata(repo_root)
     _check_installed_files(expected_version, site_dirs)
     return expected_version
 

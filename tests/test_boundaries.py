@@ -232,13 +232,18 @@ def test_tach_toml_matches_bootstrap_architecture() -> None:
     assert cfg["interfaces"] == [
         {
             "from": ["transect_firth"],
-            "expose": ["__version__"],
+            "expose": [
+                "__version__",
+                "serving.START_ERRORS",
+                "serving.ServeSettings",
+                "serving.serve",
+            ],
         },
     ]
     assert cfg["rules"] == {
         "unused_ignore_directives": "error",
         "require_ignore_directive_reasons": "error",
-        "unused_external_dependencies": "off",
+        "unused_external_dependencies": "error",
     }
 
 
@@ -343,8 +348,8 @@ async def test_real_package_passes_tach_and_boundary_controls() -> None:
             "require_ignore_directive_reasons",
         ),
         (
-            'unused_external_dependencies = "off"\n',
-            'unused_external_dependencies = "off"\n\n[external]\nexclude = ["anyio"]\n',
+            'unused_external_dependencies = "error"\n',
+            'unused_external_dependencies = "error"\n\n[external]\nexclude = ["anyio"]\n',
             "[external].exclude",
         ),
         (
@@ -389,35 +394,24 @@ def test_config_invariants_reject_weakened_tach_toml(
     assert any(expected_fragment in err for err in errors), errors
 
 
-def test_config_invariants_require_unused_external_error_when_runtime_deps_added(
+def test_config_invariants_require_unused_external_error_with_runtime_deps(
     tmp_path: Path,
 ) -> None:
-    """Once `[project].dependencies` is non-empty, `unused_external_dependencies` must be error."""
+    """While `[project].dependencies` is non-empty, `unused_external_dependencies` is error."""
     mod = _load_check_boundaries()
     repo = _make_mini_repo(tmp_path / "runtime-dep")
-    pyproject_path = repo / "pyproject.toml"
-    pyproject_path.write_text(
-        pyproject_path.read_text(encoding="utf-8").replace(
-            "dependencies = []",
-            'dependencies = ["anyio>=4.0"]',
-            1,
-        ),
-        encoding="utf-8",
+    tach_path = repo / "tach.toml"
+    original = tach_path.read_text(encoding="utf-8")
+    weakened = original.replace(
+        'unused_external_dependencies = "error"',
+        'unused_external_dependencies = "off"',
+        1,
     )
+    assert weakened != original
+    tach_path.write_text(weakened, encoding="utf-8")
 
     errors = mod.check_tach_config_invariants(repo)
     assert any("unused_external_dependencies" in err for err in errors), errors
-
-    tach_path = repo / "tach.toml"
-    tach_path.write_text(
-        tach_path.read_text(encoding="utf-8").replace(
-            'unused_external_dependencies = "off"',
-            'unused_external_dependencies = "error"',
-            1,
-        ),
-        encoding="utf-8",
-    )
-    assert mod.check_tach_config_invariants(repo) == []
 
 
 @pytest.mark.parametrize(
@@ -572,7 +566,7 @@ async def test_type_checking_import_interface_and_main_boundaries_are_enforced(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("package_name", ["requests", "anyio"])
+@pytest.mark.parametrize("package_name", ["requests", "coverage"])
 async def test_undeclared_third_party_or_dev_import_fails_tach_check_external(
     tmp_path: Path,
     package_name: str,
@@ -668,8 +662,8 @@ def test_positive_controls_do_not_mutate_src(tmp_path: Path) -> None:
         ),
         (
             "exclude-requests",
-            'unused_external_dependencies = "off"\n',
-            'unused_external_dependencies = "off"\n\n[external]\nexclude = ["requests"]\n',
+            'unused_external_dependencies = "error"\n',
+            'unused_external_dependencies = "error"\n\n[external]\nexclude = ["requests"]\n',
             ("check-external",),
         ),
         (
@@ -704,7 +698,11 @@ def test_positive_controls_do_not_mutate_src(tmp_path: Path) -> None:
         ),
         (
             "remove-interfaces",
-            '[[interfaces]]\nfrom = ["transect_firth"]\nexpose = ["__version__"]\n',
+            (
+                '[[interfaces]]\nfrom = ["transect_firth"]\n'
+                'expose = ["__version__", "serving.START_ERRORS", "serving.ServeSettings", '
+                '"serving.serve"]\n'
+            ),
             "",
             ("PrivateDependency",),
         ),
@@ -893,17 +891,19 @@ async def test_boundaries_prek_hook_fires_on_python_tach_toml_and_pyproject_comm
         status_pattern=r"tach module boundaries\.+Passed",
     )
 
-    # 3. `pyproject.toml` adding runtime dep without unused_external=error is blocked, then passes.
+    # 3. `pyproject.toml` adding a runtime dep that `src/` never imports is blocked, then passes.
     original_pyproject = (repo / "pyproject.toml").read_text(encoding="utf-8")
     await _assert_commit_boundaries_hook(
         repo,
         "pyproject.toml",
-        original_pyproject.replace("dependencies = []", 'dependencies = ["anyio>=4.0"]', 1),
-        "runtime dep without unused check",
+        original_pyproject.replace(
+            "dependencies = [\n", 'dependencies = [\n  "requests>=2",\n', 1
+        ),
+        "unused runtime dep",
         path_env,
         expect_ok=False,
         status_pattern=r"tach module boundaries\.+Failed",
-        detail_substring="unused_external_dependencies",
+        detail_substring="requests",
     )
     await _assert_commit_boundaries_hook(
         repo,
