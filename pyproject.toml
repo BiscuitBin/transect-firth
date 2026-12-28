@@ -20,7 +20,17 @@ classifiers = [
   "Programming Language :: Python :: 3.15",
   "Typing :: Typed",
 ]
-dependencies = []
+# Ranges, not pins: uv.lock is the pin (decision 0003). The stack is decision 0015's.
+dependencies = [
+  "anycorn>=0.20.1,<0.21",
+  "anyio[trio]>=4.16.0,<5",
+  "duckdb>=2.0.1,<3",
+  "fastapi>=0.167.0,<1",
+  # FastAPI's own base. Named here for `ClientDisconnect`, which FastAPI does not re-export.
+  "starlette>=1.6.0,<2",
+  # Held to alliumpy's range while alliumpy is a development dependency (decision 0015).
+  "typer>=0.29.2,<0.30",
+]
 
 [project.scripts]
 transect-firth = "transect_firth.cli:main"
@@ -34,6 +44,7 @@ dev = [
   "alliumpy==3.6.1.post1",
   "anyio==4.16.0",
   "coverage==7.18.0",
+  "httpx2==2.18.1",
   "mypy==2.4.1",
   "prek==0.6.1",
   "pytest==9.2.0",

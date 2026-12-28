@@ -1,6 +1,6 @@
 # Terminology
 
-`transect-firth` adopts [Transect](https://github.com/BiscuitBin/transect)'s domain vocabulary for names in code, documentation, and (once implemented) the HTTP API.
+`transect-firth` adopts [Transect](https://github.com/BiscuitBin/transect)'s domain vocabulary for names in code, documentation, and the HTTP API.
 
 Upstream source of truth: `BiscuitBin/transect` at commit `7937dd9` (`7937dd912b361bfd509d9b732d189fcbc9136566`) for the glossary terms, and at `0902c4d7` for the push contract, which ticket 45 changed there (the maintainer moved the contract baseline on 2026-12-11). When this page and Transect's vocabulary disagree, Transect's vocabulary wins and this page is updated together with its recorded commit.
 

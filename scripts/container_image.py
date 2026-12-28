@@ -38,6 +38,8 @@ SUPPORTED_PLATFORMS: dict[str, str] = {
     "linux/arm64": "arm64",
 }
 EXPECTED_IMAGE_PYTHON: tuple[int, int] = (3, 15)
+# The first SQLite whose WAL mode cannot corrupt the ledger (decision 0014).
+MINIMUM_IMAGE_SQLITE: tuple[int, int, int] = (3, 51, 3)
 COMPLETION_MARKER_PREFIX = "__IMAGE_SMOKE_COMPLETE__"
 
 STRIPPED_ENV_VARS: frozenset[str] = frozenset(
@@ -60,9 +62,9 @@ STRIPPED_ENV_VARS: frozenset[str] = frozenset(
 )
 FORBIDDEN_IMAGE_MODULES: tuple[str, ...] = (
     "alliumpy",
-    "anyio",
     "coverage",
     "hatchling",
+    "httpx2",
     "mypy",
     "pip",
     "prek",
@@ -71,7 +73,6 @@ FORBIDDEN_IMAGE_MODULES: tuple[str, ...] = (
     "ruff",
     "setuptools",
     "tach",
-    "trio",
     "wheel",
 )
 EXPECTED_ENTRYPOINT: tuple[str, ...] = ("/opt/venv/bin/transect-firth",)
@@ -703,7 +704,7 @@ def _build_runtime_probe_script(expected_version: str, completion_marker: str) -
     """
     return "\n".join(
         [
-            "import importlib.util, os, shutil, stat, sys",
+            "import importlib.util, os, shutil, sqlite3, stat, sys",
             "from pathlib import Path",
             "failures = []",
             "uid, euid = os.getuid(), os.geteuid()",
@@ -714,6 +715,8 @@ def _build_runtime_probe_script(expected_version: str, completion_marker: str) -
             "    failures.append(f'running as root gid={gid} egid={egid}')",
             f"if sys.version_info[:2] != {EXPECTED_IMAGE_PYTHON!r}:",
             "    failures.append(f'unexpected Python {sys.version_info[:2]}')",
+            f"if sqlite3.sqlite_version_info < {MINIMUM_IMAGE_SQLITE!r}:",
+            "    failures.append(f'SQLite {sqlite3.sqlite_version} is too old for the ledger')",
             "if sys.flags.dont_write_bytecode != 1:",
             "    failures.append('PYTHONDONTWRITEBYTECODE not active')",
             "if sys.flags.no_user_site != 1:",
@@ -732,6 +735,10 @@ def _build_runtime_probe_script(expected_version: str, completion_marker: str) -
             "        failures.append(f'unexpected package path {pkg_file}')",
             "except Exception as exc:",
             "    failures.append(f'failed importing transect_firth: {exc}')",
+            "try:",
+            "    import duckdb",
+            "except Exception as exc:",
+            "    failures.append(f'failed importing duckdb: {exc}')",
             f"leaked_tools = [t for t in {FORBIDDEN_PATH_TOOLS!r} if shutil.which(t) is not None]",
             "if leaked_tools:",
             "    failures.append(f'forbidden tools on PATH: {leaked_tools}')",

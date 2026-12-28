@@ -283,13 +283,12 @@ async def test_public_api_version_and_py_typed(tmp_path: Path) -> None:
 
 
 def test_package_metadata_license_and_python_versions() -> None:
-    """Distribution metadata declares Apache-2.0, Steven Cutting, >=3.14, and no runtime deps."""
+    """Distribution metadata declares Apache-2.0, Steven Cutting, >=3.14, and ranged deps."""
     metadata = importlib.metadata.metadata("transect-firth")
     assert metadata["License-Expression"] == "Apache-2.0"
     assert metadata["Requires-Python"] == ">=3.14"
     author = metadata["Author"]
     assert author == "Steven Cutting"
-    assert not importlib.metadata.requires("transect-firth")
 
     assert (REPO_ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.15"
 
@@ -306,7 +305,11 @@ def test_package_metadata_license_and_python_versions() -> None:
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["authors"] == [{"name": author}]
-    assert pyproject["project"]["dependencies"] == []
+    dependencies = pyproject["project"]["dependencies"]
+    assert all(re.search(r">=[^,]+,<[^,]+$", dependency) for dependency in dependencies)
+    names = {re.split(r"[\[<>=]", dependency, maxsplit=1)[0] for dependency in dependencies}
+    assert names == {"anycorn", "anyio", "duckdb", "fastapi", "starlette", "typer"}
+    assert len(importlib.metadata.requires("transect-firth") or []) == len(dependencies)
     required_uv = pyproject["tool"]["uv"]["required-version"]
     assert isinstance(required_uv, str)
     assert re.fullmatch(r"==\d+\.\d+\.\d+", required_uv), required_uv

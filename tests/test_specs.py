@@ -624,7 +624,8 @@ def test_alliumpy_versions_match_single_record_and_exact_dev_pin(tmp_path: Path)
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     runtime_deps: list[str] = list(pyproject["project"]["dependencies"])
     assert not any(dep.lower().startswith("alliumpy") for dep in runtime_deps)
-    assert not importlib.metadata.requires("transect-firth")
+    installed_deps = importlib.metadata.requires("transect-firth") or []
+    assert not any(dep.lower().startswith("alliumpy") for dep in installed_deps)
 
     dev_deps: list[str] = [
         item for item in pyproject["dependency-groups"]["dev"] if isinstance(item, str)

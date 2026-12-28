@@ -43,8 +43,9 @@ FROM cgr.dev/chainguard/wolfi-base:latest@sha256:d755c5d7723c17bc9a1baed5b1461eb
 
 # Wolfi is a rolling apk repository; pinning an exact apk revision breaks rebuilds when
 # Chainguard prunes superseded revisions and blocks rolling security fixes.
+# DuckDB's extension module links to libstdc++.
 # hadolint ignore=DL3018
-RUN apk add --no-cache python-3.15-base \
+RUN apk add --no-cache libstdc++ python-3.15-base \
   && rm -rf \
     /usr/lib/python3.15/ensurepip \
     /usr/lib/python3.15/turtledemo \

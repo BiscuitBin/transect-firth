@@ -4,7 +4,7 @@
 
 ## Status
 
-Early development. No receiver features exist yet: nothing accepts, stores, confirms, or refuses a database file. Today `transect-firth` provides only the installable package skeleton (`transect_firth.__version__`) and a placeholder command-line entry point (`--help`, `--version`).
+Early development. `transect-firth serve` is a first receiver: it accepts, checks, stores and confirms database files, on one machine with a local disk. The maintainer has not approved its storage or its limits yet ([decision 0017](docs/decisions/0017-first-receiver.md)). It has no sign-in, no TLS, no metrics, and nothing that clears stored files out.
 
 ## Push contract
 
@@ -21,9 +21,10 @@ just initialize
 .venv/bin/transect-firth --help
 .venv/bin/transect-firth --version
 .venv/bin/python -m transect_firth --version
+.venv/bin/transect-firth serve --data-dir ./ai_tmp/data
 ```
 
-`just initialize` prepares this worktree's `.venv` synced to [uv.lock](uv.lock) (requires network; leaves tracked files untouched). Invoking `.venv/bin/transect-firth` or `.venv/bin/python` directly uses this worktree's environment regardless of shell `VIRTUAL_ENV` or `UV_PROJECT_ENVIRONMENT` settings.
+`just initialize` prepares this worktree's `.venv` synced to [uv.lock](uv.lock) (requires network; leaves tracked files untouched). Invoking `.venv/bin/transect-firth` or `.venv/bin/python` directly uses this worktree's environment regardless of shell `VIRTUAL_ENV` or `UV_PROJECT_ENVIRONMENT` settings. [Run the receiver](docs/run-the-receiver.md) explains `serve`, its answers and what it stores.
 
 ## Development
 
@@ -37,6 +38,7 @@ Run `just --list` to see all available recipes.
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — setup, running the check, and working with secondary worktrees
 - [CHANGELOG.md](CHANGELOG.md) — notable changes recorded in Keep a Changelog format
+- [docs/run-the-receiver.md](docs/run-the-receiver.md) — running the receiver, reading its answers and seeing what it stored
 - [docs/terminology.md](docs/terminology.md) — domain vocabulary shared with Transect
 - [docs/decisions/README.md](docs/decisions/README.md) — architecture and tooling decision records
 - [docs/release.md](docs/release.md) — release dry-run and publishing runbook

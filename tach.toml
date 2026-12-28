@@ -31,11 +31,9 @@ depends_on = []
 # The entry point uses the core only through what it exposes.
 [[interfaces]]
 from = ["transect_firth"]
-expose = ["__version__"]
+expose = ["__version__", "serving.START_ERRORS", "serving.ServeSettings", "serving.serve"]
 
 [rules]
 unused_ignore_directives = "error"
 require_ignore_directive_reasons = "error"
-# Off during bootstrap: the package has no runtime dependencies yet. The ticket that adds the
-# first one turns this to "error".
-unused_external_dependencies = "off"
+unused_external_dependencies = "error"
