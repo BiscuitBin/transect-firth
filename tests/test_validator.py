@@ -108,12 +108,17 @@ async def test_a_check_that_takes_too_long_is_ended(tmp_path: Path, scratch: Pat
 
 
 @pytest.mark.anyio
-@pytest.mark.skipif(sys.platform != "linux", reason="only Linux enforces RLIMIT_AS")
 async def test_a_check_past_its_address_space_fails(tmp_path: Path, scratch: Path) -> None:
-    """The limit on the whole process holds, whatever DuckDB does."""
+    """The limit on the whole process holds, whatever DuckDB does.
+
+    Only Linux enforces it, so only there is it set: elsewhere the check passes.
+    """
     path = write_database_file(tmp_path / "file")
     validator = ChildProcessValidator(scratch, CheckLimits(address_space=64 * 1024**2))
-    with pytest.raises(CheckFailedError, match="ended with status"):
+    if sys.platform == "linux":
+        with pytest.raises(CheckFailedError, match="ended with status"):
+            await validator.validate(path, FILE_ID)
+    else:
         await validator.validate(path, FILE_ID)
 
 

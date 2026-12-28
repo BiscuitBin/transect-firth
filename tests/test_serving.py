@@ -254,17 +254,27 @@ async def test_a_confirmed_file_survives_a_kill(tmp_path: Path) -> None:
     assert (root / "runs" / str(FILE_ID.run_id) / "1.duckdb").exists()
 
 
-def _peak_memory(process: anyio.abc.Process) -> int:
-    status = Path(f"/proc/{process.pid}/status").read_text(encoding="utf-8")
-    peak = re.search(r"VmHWM:\s+(\d+) kB", status)
-    assert peak is not None
-    return int(peak[1]) * 1024
+def _peak_memory(process: anyio.abc.Process) -> int | None:
+    """Give the most memory the process has held, where `/proc` tells it.
+
+    Returns:
+        The peak in bytes on Linux, and None elsewhere.
+    """
+    peak: int | None = None
+    if sys.platform == "linux":
+        status = Path(f"/proc/{process.pid}/status").read_text(encoding="utf-8")
+        found = re.search(r"VmHWM:\s+(\d+) kB", status)
+        assert found is not None
+        peak = int(found[1]) * 1024
+    return peak
 
 
 @pytest.mark.anyio
-@pytest.mark.skipif(sys.platform != "linux", reason="reads the peak from /proc")
 async def test_bodies_sent_at_once_do_not_pile_up_in_memory(tmp_path: Path) -> None:
-    """A client that sends faster than the disk takes is slowed down, not buffered."""
+    """A client that sends faster than the disk takes is slowed down, not buffered.
+
+    The peak is compared on Linux only. Elsewhere the bodies are still sent and answered.
+    """
     pushes, size, piece = 16, 32 * 1024**2, bytes(1024**2)
     answers: list[bytes] = []
     async with _serve_process(tmp_path / "data") as (process, url):
@@ -291,7 +301,8 @@ async def test_bodies_sent_at_once_do_not_pile_up_in_memory(tmp_path: Path) -> N
         after = _peak_memory(process)
         process.terminate()
         assert await process.wait() == 0
-    assert after - before < 2 * size
+    if before is not None and after is not None:
+        assert after - before < 2 * size
     # Each body was read to its end, and only then found to be no database.
     assert [answer[:13] for answer in answers] == [b"HTTP/1.1 500 "] * pushes
 
